@@ -70,6 +70,8 @@ pub enum TerminalError {
     ProcessInputClosed(String),
     #[error("command isolation is required but unavailable on this machine ({0:?}); the command was not run")]
     IsolationUnavailable(IsolationUnavailableReason),
+    #[error("the terminal's programs have not read the earlier input; nothing was sent")]
+    TooMuchInput,
     #[error("PTY error: {0}")]
     Pty(String),
     #[error("terminal I/O error: {0}")]
@@ -87,6 +89,7 @@ impl TerminalError {
             Self::ProcessLimit(_) => "terminal.process_limit",
             Self::ProcessInputClosed(_) => "terminal.process_input_closed",
             Self::IsolationUnavailable(_) => "terminal.isolation_unavailable",
+            Self::TooMuchInput => "terminal.too_much_input",
             Self::Pty(_) => "terminal.pty_error",
             Self::Io(_) => "terminal.io",
         }
@@ -1075,6 +1078,154 @@ mod tests {
         }
 
         in_time("the terminal closes", move || manager.close_all());
+        wait_until_gone(alive);
+    }
+
+    #[cfg(unix)]
+    fn wait_for_text(sub: &PtyOutputSubscription, text: &str) {
+        let mut output = String::new();
+        while !output.contains(text) {
+            let event = sub.recv_timeout(Duration::from_secs(60)).expect("output");
+            if let PtyEvent::Output(chunk) = event {
+                output.push_str(&chunk.text);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_that_is_read_late_arrives_complete_and_in_order() {
+        let root = tempdir().expect("workspace tempdir");
+        let input: String = (0..150_000).map(|number| format!("{number}\n")).collect();
+        let line = format!(
+            "sh -c 'exec 5> alive; stty raw -echo; echo RE\"\"ADY; read x < gate; \
+             head -c {} > copy; echo DO\"\"NE'",
+            input.len()
+        );
+        let (manager, sub, _alive) = terminal_with_job(root.path(), &line);
+        wait_for_text(&sub, "READY");
+        let id = manager.list_sessions().remove(0).session_id;
+
+        let sent = input.clone();
+        let manager = in_time("the input is taken", move || {
+            manager.write_input(&id, sent.as_bytes()).expect("write");
+            manager
+        });
+        let gate = root.path().join("gate");
+        in_time("the program reads", move || std::fs::write(gate, "\n")).expect("open the gate");
+        wait_for_text(&sub, "DONE");
+        let copy = std::fs::read_to_string(root.path().join("copy")).expect("read the copy");
+        assert!(copy == input);
+        drop(manager);
+    }
+
+    /// A program in the foreground that reads nothing, with a large paste waiting for it. Then
+    /// `key` is pressed and the shell must take the next command.
+    #[cfg(unix)]
+    fn press_behind_unread_input(
+        key: &'static [u8],
+    ) -> (PtySessionManager, PtyOutputSubscription, std::fs::File) {
+        let root = tempdir().expect("workspace tempdir");
+        let (manager, sub, alive) =
+            terminal_with_job(root.path(), "sh -c 'exec 5> alive; read x < gate'");
+        let id = manager.list_sessions().remove(0).session_id;
+        let manager = in_time("the input is taken", move || {
+            let pasted = "echo pasted >> pasted\n".repeat(50_000);
+            manager.write_input(&id, pasted.as_bytes()).expect("paste");
+            manager.write_input(&id, key).expect("press the key");
+            manager
+        });
+        let id = manager.list_sessions().remove(0).session_id;
+        // The shell can discard what comes in before it is back in the foreground.
+        let mut output = String::new();
+        while !output.contains("AFTER") {
+            manager
+                .write_input(&id, b"echo AF\"\"TER\n")
+                .expect("write");
+            while let Ok(PtyEvent::Output(chunk)) = sub.recv_timeout(Duration::from_millis(200)) {
+                output.push_str(&chunk.text);
+            }
+        }
+        assert!(!root.path().join("pasted").exists());
+        (manager, sub, alive)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_that_end_a_program_arrive_although_earlier_input_was_not_read() {
+        for key in [b"\x03", b"\x1c"] {
+            let (_manager, _sub, alive) = press_behind_unread_input(key);
+            wait_until_gone(alive);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_can_be_suspended_although_earlier_input_was_not_read() {
+        let (manager, sub, alive) = press_behind_unread_input(b"\x1a");
+        let id = manager.list_sessions().remove(0).session_id;
+        manager
+            .write_input(&id, b"kill -0 %1 && echo STILL\"\"THERE\n")
+            .expect("write");
+        wait_for_text(&sub, "STILLTHERE");
+        in_time("the terminal closes", move || manager.close_all());
+        wait_until_gone(alive);
+    }
+
+    /// What a program that takes `length` raw bytes gets when `inputs` are written, with `keys`
+    /// as arguments for `stty`.
+    #[cfg(unix)]
+    fn received(keys: &str, inputs: &[&[u8]], length: usize) -> Vec<u8> {
+        let root = tempdir().expect("workspace tempdir");
+        let line = format!(
+            "sh -c 'exec 5> alive; stty -icanon -echo {keys}; echo RE\"\"ADY; read x < gate; \
+             head -c {length} > copy; echo DO\"\"NE'"
+        );
+        let (manager, sub, _alive) = terminal_with_job(root.path(), &line);
+        wait_for_text(&sub, "READY");
+        let id = manager.list_sessions().remove(0).session_id;
+        for input in inputs {
+            manager.write_input(&id, input).expect("write");
+        }
+        let gate = root.path().join("gate");
+        in_time("the program reads", move || std::fs::write(gate, "\n")).expect("open the gate");
+        wait_for_text(&sub, "DONE");
+        std::fs::read(root.path().join("copy")).expect("read the copy")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_is_switched_off_discards_nothing() {
+        let typed: [&[u8]; 3] = [b"before", b"\x00", b"after"];
+        assert_eq!(received("intr undef", &typed, 12), b"before\0after");
+        let typed: [&[u8]; 3] = [b"before", b"\xff", b"after"];
+        assert_eq!(received("intr undef", &typed, 12), b"before\xffafter");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pasted_control_characters_neither_interrupt_nor_discard() {
+        let typed: [&[u8]; 2] = [b"before", b"a\x03b\x1ac\x1cd\x07e"];
+        assert_eq!(received("quit ^G", &typed, 11), b"beforeabcde");
+        // Also when the program handles the keys itself now, because that can change.
+        assert_eq!(received("-isig", &typed, 12), b"beforeabcd\x07e");
+        let marked: [&[u8]; 1] = [b"\x1b[200~a\x03b\x1b[201~"];
+        assert_eq!(received("-isig", &marked, 15), marked[0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_with_unread_input_takes_a_limited_amount_and_closes() {
+        let root = tempdir().expect("workspace tempdir");
+        let (manager, _sub, alive) =
+            terminal_with_job(root.path(), "sh -c 'exec 5> alive; read x < gate'");
+        let id = manager.list_sessions().remove(0).session_id;
+        in_time("the terminal closes", move || {
+            let megabyte = vec![b'a'; 1024 * 1024];
+            let refused = (0..20).find_map(|_| manager.write_input(&id, &megabyte).err());
+            assert!(matches!(refused, Some(TerminalError::TooMuchInput)));
+            manager.close_session(&id).expect("close");
+        });
         wait_until_gone(alive);
     }
 

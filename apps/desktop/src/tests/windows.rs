@@ -801,6 +801,31 @@ fn news_of_the_runs_reaches_every_window_once() {
 
 #[cfg(unix)]
 #[test]
+fn input_that_a_terminal_cannot_take_is_refused_with_a_reason() {
+    let mut windows = TwoWindows::open();
+    windows.dispatch(
+        MAIN,
+        TerminalBrowserMsg::PtySpawnTabWithShell(Some("sh".into())),
+    );
+    windows.running.turn();
+    let store = windows.running.store(MAIN);
+    let session_id = store.tools().terminal().active_pty_id().get_untracked();
+    windows.dispatch(
+        MAIN,
+        TerminalBrowserMsg::PtySendInput {
+            session_id,
+            bytes: vec![b'a'; 64 * 1024 * 1024],
+        },
+    );
+    windows.running.turn();
+    assert_eq!(
+        store.shell().toast_message().get_untracked(),
+        "终端中等待处理的内容太多，这次没有发送"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_terminal_goes_on_whichever_window_shows_it() {
     let mut windows = TwoWindows::open();
     let other = windows.other;

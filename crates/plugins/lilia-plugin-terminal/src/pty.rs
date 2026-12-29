@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use crate::TerminalError;
 /// Default bounded scrollback buffer capacity per interactive PTY session (256 KiB).
 pub const DEFAULT_PTY_SCROLLBACK_BYTES: usize = 256 * 1024;
 const PTY_READ_CHUNK_BYTES: usize = 4 * 1024;
+const MAX_WAITING_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Descriptor for an available interactive shell preset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,7 +444,69 @@ impl SharedPtyState {
     }
 }
 
+/// Input that the programs in the terminal have not taken yet. A thread of its own passes it on,
+/// so that nobody waits for a program that does not read.
+#[derive(Default)]
+struct InputQueue {
+    input: Mutex<WaitingInput>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WaitingInput {
+    bytes: VecDeque<u8>,
+    closed: bool,
+}
+
+impl InputQueue {
+    fn lock(&self) -> MutexGuard<'_, WaitingInput> {
+        self.input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits for input. `None` once the queue is closed.
+    fn next(&self) -> Option<MutexGuard<'_, WaitingInput>> {
+        let input = self
+            .changed
+            .wait_while(self.lock(), |input| input.bytes.is_empty() && !input.closed)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!input.closed).then_some(input)
+    }
+
+    fn close(&self) {
+        *self.lock() = WaitingInput {
+            bytes: VecDeque::new(),
+            closed: true,
+        };
+        self.changed.notify_all();
+    }
+}
+
+/// The keys with which the terminal interrupts, quits or suspends its program at the moment.
+#[derive(Default)]
+struct SignalKeys {
+    keys: Vec<u8>,
+    discard_input: bool,
+}
+
+/// Longer input is text that was pasted or composed.
+fn is_key_press(input: &[u8]) -> bool {
+    matches!(input, [] | [_] | [0x1b, _])
+}
+
+/// Text must not act as a key. A program that asked for marked pastes and handles the keys itself
+/// gets the text as it is.
+fn without_signal_keys(text: &[u8], active: &[u8]) -> Vec<u8> {
+    const USUAL: [u8; 3] = [0x03, 0x1a, 0x1c];
+    let marked = text.starts_with(b"\x1b[200~");
+    let mut text = text.to_vec();
+    text.retain(|byte| !active.contains(byte) && (marked || !USUAL.contains(byte)));
+    text
+}
+
 struct LivePtySession {
+    input: Arc<InputQueue>,
     state: Arc<Mutex<SharedPtyState>>,
     backend: Mutex<PlatformPtyBackend>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -462,7 +525,39 @@ impl LivePtySession {
         Ok(())
     }
 
+    fn write_input(&self, data: &[u8]) -> Result<(), TerminalError> {
+        let backend = self
+            .backend
+            .lock()
+            .map_err(|_| TerminalError::Pty("PTY backend lock poisoned".into()))?;
+        let mut waiting = self.input.lock();
+        if waiting.closed {
+            return Err(TerminalError::Pty("PTY session is closed".into()));
+        }
+        let keys = backend.signal_keys();
+        let text;
+        let data = if is_key_press(data) {
+            // Such a key discards what was not read before it, as the terminal itself does. Behind
+            // that input it would never arrive.
+            if keys.discard_input && data.iter().any(|byte| keys.keys.contains(byte)) {
+                waiting.bytes.clear();
+                backend.discard_unread_input();
+            }
+            data
+        } else {
+            text = without_signal_keys(data, &keys.keys);
+            &text
+        };
+        if waiting.bytes.len() + data.len() > MAX_WAITING_INPUT_BYTES {
+            return Err(TerminalError::TooMuchInput);
+        }
+        waiting.bytes.extend(data);
+        self.input.changed.notify_all();
+        Ok(())
+    }
+
     fn close(&self) {
+        self.input.close();
         if let Ok(mut backend) = self.backend.lock() {
             let shell_ended = backend.terminate();
             if let Ok(mut threads) = self.threads.lock() {
@@ -584,6 +679,7 @@ impl PtySessionManager {
         }));
 
         let session = Arc::new(LivePtySession {
+            input: Arc::default(),
             state: Arc::clone(&state),
             backend: Mutex::new(spawned.backend),
             threads: Mutex::new(Vec::new()),
@@ -595,6 +691,12 @@ impl PtySessionManager {
             if let Ok(mut state) = reader_state.lock() {
                 state.output_closed();
             }
+        })?;
+        let input = Arc::clone(&session.input);
+        let writer = spawned.writer;
+        session.start_thread(format!("lilia-pty-write-{session_id}"), move || {
+            writer.run_write_loop(&input);
+            input.close();
         })?;
         let shell = spawned.shell;
         session.start_thread(format!("lilia-pty-wait-{session_id}"), move || {
@@ -612,14 +714,11 @@ impl PtySessionManager {
         Ok(info)
     }
 
-    /// Writes raw input bytes (keystrokes, commands, control sequences) to the PTY session.
+    /// Passes raw input bytes (keystrokes, commands, control sequences) to the PTY session, in
+    /// order and without waiting until they are read. Either all of `data` is taken or nothing.
+    /// Pasted text loses the characters that would interrupt, quit or suspend the program.
     pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), TerminalError> {
-        let session = self.lookup_session(session_id)?;
-        let mut backend = session
-            .backend
-            .lock()
-            .map_err(|_| TerminalError::Pty("PTY backend lock poisoned".into()))?;
-        backend.write_input(data)
+        self.lookup_session(session_id)?.write_input(data)
     }
 
     /// Resizes the PTY grid dimensions and notifies the child process (`ResizePseudoConsole` / `SIGWINCH`).
@@ -815,6 +914,7 @@ struct SpawnedPlatformPty {
     pid: u32,
     backend: PlatformPtyBackend,
     reader: PlatformPtyReader,
+    writer: PlatformPtyWriter,
     shell: PlatformShell,
 }
 
@@ -830,7 +930,7 @@ mod platform {
     use std::ptr::{null, null_mut};
     use std::sync::Mutex;
 
-    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
+    use super::{InputQueue, PTY_READ_CHUNK_BYTES, SharedPtyState, SignalKeys, SpawnedPlatformPty};
     use crate::TerminalError;
     use crate::runner::win_job;
 
@@ -961,7 +1061,6 @@ mod platform {
 
     pub(super) struct PlatformPtyBackend {
         hpc: *mut c_void,
-        input_write: *mut c_void,
         job_handle: *mut c_void,
         process_handle: *mut c_void,
         thread_handle: *mut c_void,
@@ -975,6 +1074,48 @@ mod platform {
     }
 
     unsafe impl Send for PlatformPtyReader {}
+
+    pub(super) struct PlatformPtyWriter {
+        input_write: *mut c_void,
+    }
+
+    unsafe impl Send for PlatformPtyWriter {}
+
+    impl PlatformPtyWriter {
+        /// Closing the pseudo console ends a write that waits for room.
+        pub(super) fn run_write_loop(self, queue: &InputQueue) {
+            while let Some(mut waiting) = queue.next() {
+                let count = waiting.bytes.len().min(PTY_READ_CHUNK_BYTES);
+                let chunk: Vec<u8> = waiting.bytes.drain(..count).collect();
+                drop(waiting);
+                let mut rest = chunk.as_slice();
+                while !rest.is_empty() {
+                    let mut written: u32 = 0;
+                    let ok = unsafe {
+                        WriteFile(
+                            self.input_write,
+                            rest.as_ptr(),
+                            rest.len() as u32,
+                            &mut written,
+                            null_mut(),
+                        )
+                    };
+                    if ok == 0 || written == 0 {
+                        return;
+                    }
+                    rest = &rest[written as usize..];
+                }
+            }
+        }
+    }
+
+    impl Drop for PlatformPtyWriter {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.input_write);
+            }
+        }
+    }
 
     pub(super) struct PlatformShell {
         process_handle: *mut c_void,
@@ -1227,11 +1368,13 @@ mod platform {
             };
             let backend = Self {
                 hpc,
-                input_write: pty_in_write,
                 job_handle,
                 process_handle: pi.h_process,
                 thread_handle: pi.h_thread,
                 closed: false,
+            };
+            let writer = PlatformPtyWriter {
+                input_write: pty_in_write,
             };
             if duplicated == 0 {
                 let err = io::Error::last_os_error();
@@ -1247,42 +1390,18 @@ mod platform {
                 reader: PlatformPtyReader {
                     output_read: pty_out_read,
                 },
+                writer,
                 shell: PlatformShell {
                     process_handle: dup_proc,
                 },
             })
         }
 
-        pub(super) fn write_input(&mut self, data: &[u8]) -> Result<(), TerminalError> {
-            if self.closed || self.input_write.is_null() {
-                return Err(TerminalError::Pty("PTY session is closed".into()));
-            }
-            let mut offset = 0;
-            while offset < data.len() {
-                let remaining = &data[offset..];
-                let to_write = remaining.len().min(u32::MAX as usize) as u32;
-                let mut written: u32 = 0;
-                let ok = unsafe {
-                    WriteFile(
-                        self.input_write,
-                        remaining.as_ptr(),
-                        to_write,
-                        &mut written,
-                        null_mut(),
-                    )
-                };
-                if ok == 0 {
-                    return Err(TerminalError::Io(io::Error::last_os_error()));
-                }
-                if written == 0 {
-                    return Err(TerminalError::Pty(
-                        "short write (0 bytes) to ConPTY input pipe".into(),
-                    ));
-                }
-                offset += written as usize;
-            }
-            Ok(())
+        pub(super) fn signal_keys(&self) -> SignalKeys {
+            SignalKeys::default()
         }
+
+        pub(super) fn discard_unread_input(&self) {}
 
         pub(super) fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
             if self.closed || self.hpc.is_null() {
@@ -1317,12 +1436,6 @@ mod platform {
                 unsafe {
                     TerminateProcess(self.process_handle, 1);
                 }
-            }
-            if !self.input_write.is_null() {
-                unsafe {
-                    CloseHandle(self.input_write);
-                }
-                self.input_write = null_mut();
             }
             if !self.hpc.is_null() {
                 unsafe {
@@ -1363,7 +1476,7 @@ mod platform {
 #[cfg(unix)]
 mod platform {
     use std::collections::BTreeSet;
-    use std::ffi::{CStr, OsStr, c_char};
+    use std::ffi::{CStr, OsStr, OsString, c_char};
     use std::fs::File;
     use std::io::{self, PipeReader, PipeWriter, Read, Write};
     use std::os::unix::ffi::OsStrExt;
@@ -1374,13 +1487,18 @@ mod platform {
     use std::process::{Child, Command};
     use std::sync::Mutex;
 
-    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
+    use super::{InputQueue, PTY_READ_CHUNK_BYTES, SharedPtyState, SignalKeys, SpawnedPlatformPty};
     use crate::TerminalError;
 
     #[cfg(target_os = "macos")]
     const O_NOCTTY: i32 = 0x20000;
     #[cfg(not(target_os = "macos"))]
     const O_NOCTTY: i32 = 0x100;
+
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x4;
+    #[cfg(not(target_os = "macos"))]
+    const O_NONBLOCK: i32 = 0x800;
 
     #[cfg(target_os = "macos")]
     const TIOCSWINSZ: u64 = 0x8008_7467;
@@ -1410,6 +1528,8 @@ mod platform {
         fn getsid(pid: i32) -> i32;
         fn getpgid(pid: i32) -> i32;
         fn waitid(id_type: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
+        fn tcgetattr(fd: i32, settings: *mut Termios) -> i32;
+        fn tcflush(fd: i32, queue: i32) -> i32;
         fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
         #[cfg(target_os = "macos")]
         fn proc_listallpids(buffer: *mut core::ffi::c_void, size: i32) -> i32;
@@ -1431,6 +1551,42 @@ mod platform {
     #[repr(C, align(16))]
     struct SigInfo([i32; 32]);
 
+    /// `struct termios`. Larger and more strictly aligned than any of the supported systems needs.
+    #[repr(C, align(16))]
+    struct Termios([u8; 256]);
+
+    impl Termios {
+        #[cfg(target_os = "macos")]
+        fn signal_keys(&self) -> SignalKeys {
+            self.read_signal_keys(24, 0x80, 0x8000_0000, [32 + 8, 32 + 9, 32 + 10], 0xff)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn signal_keys(&self) -> SignalKeys {
+            self.read_signal_keys(12, 0x1, 0x80, [17, 17 + 1, 17 + 10], 0)
+        }
+
+        fn read_signal_keys(
+            &self,
+            local_flags: usize,
+            signals: u32,
+            keeps_input: u32,
+            keys: [usize; 3],
+            no_key: u8,
+        ) -> SignalKeys {
+            let flags: [u8; 4] = std::array::from_fn(|at| self.0[local_flags + at]);
+            let flags = u32::from_ne_bytes(flags);
+            if flags & signals == 0 {
+                return SignalKeys::default();
+            }
+            let keys = keys.into_iter().map(|at| self.0[at]);
+            SignalKeys {
+                keys: keys.filter(|key| *key != no_key).collect(),
+                discard_input: flags & keeps_input == 0,
+            }
+        }
+    }
+
     const SI_CODE: usize = 2;
     #[cfg(all(not(target_os = "macos"), target_pointer_width = "64"))]
     const SI_STATUS: usize = 6;
@@ -1438,11 +1594,21 @@ mod platform {
     const SI_STATUS: usize = 5;
 
     pub(super) struct PlatformPtyBackend {
-        master_write: Option<File>,
-        stop_reader: Option<PipeWriter>,
+        master: Option<File>,
+        slave_name: OsString,
+        stop: Option<PipeWriter>,
         /// Collected only when the session is closed: until then its number, which is also the
         /// number of the terminal's session, cannot be given to another process.
         child: Option<Child>,
+    }
+
+    /// The handle is not passed on to other programs.
+    fn open_terminal(path: &OsStr, flags: i32) -> io::Result<File> {
+        File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOCTTY | flags)
+            .open(path)
     }
 
     pub(super) struct PlatformPtyReader {
@@ -1453,22 +1619,9 @@ mod platform {
     impl PlatformPtyReader {
         /// Reads until every program has let go of the terminal or the session is closed.
         pub(super) fn run_read_loop(mut self, state: &Mutex<SharedPtyState>) {
-            const POLLIN: i16 = 1;
             let mut buf = [0u8; PTY_READ_CHUNK_BYTES];
             loop {
-                let mut fds =
-                    [self.stop.as_raw_fd(), self.master_read.as_raw_fd()].map(|fd| PollFd {
-                        fd,
-                        events: POLLIN,
-                        revents: 0,
-                    });
-                if unsafe { poll(fds.as_mut_ptr(), fds.len() as PollCount, -1) } < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if fds[0].revents != 0 {
+                if wait_for(&self.master_read, POLLIN, &self.stop).is_none() {
                     break;
                 }
                 match self.master_read.read(&mut buf) {
@@ -1478,8 +1631,61 @@ mod platform {
                             guard.push_output(&buf[..n]);
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) => {}
                     Err(_) => break,
+                }
+            }
+        }
+    }
+
+    const POLLIN: i16 = 0x1;
+    const POLLOUT: i16 = 0x4;
+
+    /// What `terminal` is ready for. `None` once `stop` has ended.
+    fn wait_for(terminal: &File, events: i16, stop: &PipeReader) -> Option<i16> {
+        let entry = |fd, events| PollFd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let mut fds = [
+            entry(stop.as_raw_fd(), POLLIN),
+            entry(terminal.as_raw_fd(), events),
+        ];
+        while unsafe { poll(fds.as_mut_ptr(), fds.len() as PollCount, -1) } < 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
+        (fds[0].revents == 0).then_some(fds[1].revents)
+    }
+
+    pub(super) struct PlatformPtyWriter {
+        master: File,
+        stop: PipeReader,
+    }
+
+    impl PlatformPtyWriter {
+        /// Writes until no program has the terminal open any more or the session is closed.
+        pub(super) fn run_write_loop(mut self, queue: &InputQueue) {
+            while let Some(waiting) = queue.next() {
+                drop(waiting);
+                let Some(ready) = wait_for(&self.master, POLLOUT, &self.stop) else {
+                    return;
+                };
+                let Some(mut waiting) = queue.next() else {
+                    return;
+                };
+                match self.master.write(waiting.bytes.as_slices().0) {
+                    Ok(count) => drop(waiting.bytes.drain(..count)),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock && ready & !POLLOUT == 0 => {}
+                    Err(_) => return,
                 }
             }
         }
@@ -1563,15 +1769,7 @@ mod platform {
             cols: u16,
             rows: u16,
         ) -> Result<SpawnedPlatformPty, TerminalError> {
-            // Handles that std opens or clones are not passed on to other programs.
-            let open_terminal = |path: &OsStr| {
-                File::options()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(O_NOCTTY)
-                    .open(path)
-            };
-            let master = open_terminal(OsStr::new("/dev/ptmx"))?;
+            let master = open_terminal(OsStr::new("/dev/ptmx"), O_NONBLOCK)?;
             let master_fd = master.as_raw_fd();
             if unsafe { grantpt(master_fd) } != 0 || unsafe { unlockpt(master_fd) } != 0 {
                 return Err(TerminalError::Io(io::Error::last_os_error()));
@@ -1581,7 +1779,8 @@ mod platform {
                 return Err(TerminalError::Io(io::Error::last_os_error()));
             }
             let slave_name = unsafe { CStr::from_ptr(slave_name.as_ptr()) };
-            let slave = open_terminal(OsStr::from_bytes(slave_name.to_bytes()))?;
+            let slave_name = OsStr::from_bytes(slave_name.to_bytes()).to_owned();
+            let slave = open_terminal(&slave_name, 0)?;
 
             let ws = Winsize {
                 ws_row: rows,
@@ -1614,7 +1813,11 @@ mod platform {
             }
 
             let master_read = master.try_clone()?;
-            let (stop, stop_reader) = io::pipe()?;
+            let (stop, stop_threads) = io::pipe()?;
+            let writer = PlatformPtyWriter {
+                master: master.try_clone()?,
+                stop: stop.try_clone()?,
+            };
             let child = cmd.spawn().map_err(|source| TerminalError::Spawn {
                 program: shell.to_owned(),
                 source,
@@ -1624,26 +1827,49 @@ mod platform {
             Ok(SpawnedPlatformPty {
                 pid,
                 backend: Self {
-                    master_write: Some(master),
-                    stop_reader: Some(stop_reader),
+                    master: Some(master),
+                    slave_name,
+                    stop: Some(stop_threads),
                     child: Some(child),
                 },
                 reader: PlatformPtyReader { master_read, stop },
+                writer,
                 shell: PlatformShell { pid },
             })
         }
 
-        pub(super) fn write_input(&mut self, data: &[u8]) -> Result<(), TerminalError> {
-            let Some(file) = self.master_write.as_mut() else {
-                return Err(TerminalError::Pty("PTY session is closed".into()));
-            };
-            file.write_all(data)?;
-            file.flush()?;
-            Ok(())
+        pub(super) fn signal_keys(&self) -> SignalKeys {
+            let mut settings = Termios([0; 256]);
+            match &self.master {
+                Some(master) if unsafe { tcgetattr(master.as_raw_fd(), &mut settings) } == 0 => {
+                    settings.signal_keys()
+                }
+                _ => SignalKeys::default(),
+            }
+        }
+
+        pub(super) fn discard_unread_input(&self) {
+            #[cfg(target_os = "macos")]
+            const TCIFLUSH: i32 = 1;
+            #[cfg(not(target_os = "macos"))]
+            const TCIFLUSH: i32 = 0;
+            // Linux keeps input that has no room yet apart, on the side that wrote it.
+            #[cfg(not(target_os = "macos"))]
+            if let Some(master) = &self.master {
+                const TCOFLUSH: i32 = 1;
+                unsafe {
+                    tcflush(master.as_raw_fd(), TCOFLUSH);
+                }
+            }
+            if let Ok(slave) = open_terminal(&self.slave_name, O_NONBLOCK) {
+                unsafe {
+                    tcflush(slave.as_raw_fd(), TCIFLUSH);
+                }
+            }
         }
 
         pub(super) fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-            let Some(file) = self.master_write.as_ref() else {
+            let Some(file) = self.master.as_ref() else {
                 return Err(TerminalError::Pty("PTY session is closed".into()));
             };
             let ws = Winsize {
@@ -1665,8 +1891,8 @@ mod platform {
             {
                 kill_session(session);
             }
-            self.stop_reader = None;
-            self.master_write = None;
+            self.stop = None;
+            self.master = None;
             true
         }
 
@@ -1686,7 +1912,7 @@ mod platform {
     }
 }
 
-use platform::{PlatformPtyBackend, PlatformPtyReader, PlatformShell};
+use platform::{PlatformPtyBackend, PlatformPtyReader, PlatformPtyWriter, PlatformShell};
 
 #[cfg(test)]
 mod tests {

@@ -277,9 +277,19 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError> {
         let terminal_service = self.harness_read().terminal_service();
         let _ = terminal_service.set_scrollback(session_id, 0);
-        terminal_service
-            .write_input(session_id, bytes)
-            .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
+        match terminal_service.write_input(session_id, bytes) {
+            Ok(()) => {}
+            Err(TerminalError::TooMuchInput) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let note = "终端中等待处理的内容太多，这次没有发送";
+                    self.show_toast(session.store, "error", note);
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(DesktopError::Harness(HarnessError::Agent(err.to_string()))),
+        }
         self.pty_refresh_output(window_id, cx, session_id)?;
         Ok(())
     }
