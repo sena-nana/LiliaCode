@@ -157,7 +157,6 @@ pub(crate) fn scrolled_tabs<T: 'static>(
 ) -> impl IntoView {
     let strip = node_ref();
     let changes = signal(0_u32);
-    // The tabs hear of the choice at the same time, so they are only looked at after this.
     watch_effect(move || {
         chosen();
         changes.update(|changes| *changes += 1);
@@ -166,10 +165,13 @@ pub(crate) fn scrolled_tabs<T: 'static>(
         move || changes.get(),
         move |_| {
             on_mount(move |cx| {
-                let tab = strip.get_untracked();
-                if let Some(tab) = tab.and_then(|strip| selected_option(cx, strip)) {
-                    bring_into_view(cx, tab);
-                }
+                // The tabs hear of the choice at the same time, so they are only looked at then.
+                cx.after_flush().run(move |cx| {
+                    let tab = strip.get_untracked();
+                    if let Some(tab) = tab.and_then(|strip| selected_option(cx, strip)) {
+                        bring_into_view(cx, tab);
+                    }
+                });
             });
         },
     );
