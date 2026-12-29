@@ -8,6 +8,7 @@ use super::*;
 use crate::panels::line_count;
 use crate::store::{ReviewComment, files_to_commit, listed_files};
 
+const CHOOSE_FILES: &str = "先选择要提交的文件";
 const MAX_SHOWN_LINES: usize = 500;
 const COMMENTS_MAX_HEIGHT_PX: f32 = 240.0;
 
@@ -622,6 +623,13 @@ pub(super) fn build_conversation_changes_footer(store: Store<WorkbenchStore>) ->
     let changes = tools.changes();
     let chosen =
         move || files_to_commit(&changes.files().get(), &changes.commit_excluded().get()).len();
+    let commit_blocked = move || {
+        if chosen() == 0 {
+            return Arc::from(CHOOSE_FILES);
+        }
+        let message = tools.git().draft_commit_message().get();
+        reason_when(message.trim().is_empty(), NAME_COMMIT)
+    };
     let form = when(
         move || changes.commit_open().get(),
         move || {
@@ -652,6 +660,7 @@ pub(super) fn build_conversation_changes_footer(store: Store<WorkbenchStore>) ->
                         .disabled(move || {
                             tools.git().git_commit_generating().get() || chosen() == 0
                         })
+                        .disabled_reason(move || reason_when(chosen() == 0, CHOOSE_FILES))
                         .on_cx(|_, _: &Activate, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
                                 CodingMsg::GitGenerateCommitMessage,
@@ -715,10 +724,8 @@ pub(super) fn build_conversation_changes_footer(store: Store<WorkbenchStore>) ->
                                 .icon(tabler::GIT_COMMIT),
                         )
                         .label(move || format!("提交 {} 个文件", chosen()))
-                        .disabled(move || {
-                            chosen() == 0
-                                || tools.git().draft_commit_message().get().trim().is_empty()
-                        })
+                        .disabled(move || !commit_blocked().is_empty())
+                        .disabled_reason(commit_blocked)
                         .on_cx(|_, _: &Activate, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
                                 CodingMsg::CommitConversationFiles,

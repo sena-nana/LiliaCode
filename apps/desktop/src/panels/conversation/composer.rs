@@ -22,7 +22,9 @@ use nana_ui::theme::{
 use crate::actions::action_id_for_mode;
 use crate::composer::{build_composer_completions, file_mentions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
-use crate::panels::{build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip};
+use crate::panels::{
+    build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip, reason_when,
+};
 use crate::store::PluginsStoreStoreFields;
 use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerEditorFile, ComposerStoreStoreFields,
@@ -467,12 +469,9 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                     .flex_shrink(0.0),
                     target_ids::COMPOSER_SEND,
                 )
-                .tooltip(move || {
-                    Some(Arc::<str>::from(if has_blocking_interaction(store) {
-                        "请先处理上方待确认项"
-                    } else {
-                        "发送"
-                    }))
+                .tooltip(|| Some(Arc::<str>::from("发送")))
+                .disabled_reason(move || {
+                    reason_when(has_blocking_interaction(store), "先处理上方待确认的事项")
                 })
                 .disabled(move || {
                     has_blocking_interaction(store)

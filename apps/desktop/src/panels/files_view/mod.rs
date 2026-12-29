@@ -35,7 +35,7 @@ use nana_ui_core::FlexWrap;
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::{
     PANEL_INSET_X, centered_empty_slot, compact_single_line_segmented, horizontal_scroll_strip,
-    panel_toolbar, surface_item_card,
+    needs_project, panel_toolbar, surface_item_card,
 };
 use crate::store::{
     CodeHints, FilesStoreStoreFields, LspDiagnosticRow, LspDiagnosticRowStoreFields,
@@ -91,6 +91,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
         bind_target(
             widget(IconButton::tool(tabler::FILE_PLUS, "新建文件").with_tooltip("新建文件"))
                 .disabled(move || shell.active_project_id().get().is_empty())
+                .disabled_reason(move || needs_project(store))
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                         CodingMsg::ToggleNewFileForm,
@@ -101,6 +102,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
         bind_target(
             widget(IconButton::tool(tabler::FOLDER_PLUS, "新建文件夹").with_tooltip("新建文件夹"))
                 .disabled(move || shell.active_project_id().get().is_empty())
+                .disabled_reason(move || needs_project(store))
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                         CodingMsg::ToggleNewDirForm,
@@ -111,6 +113,7 @@ pub fn build_files_view(store: Store<WorkbenchStore>) -> impl IntoView {
         bind_target(
             widget(IconButton::tool(tabler::REFRESH, "刷新文件").with_tooltip("刷新文件"))
                 .disabled(move || shell.active_project_id().get().is_empty())
+                .disabled_reason(move || needs_project(store))
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshWorkspaceFiles));
                 }),

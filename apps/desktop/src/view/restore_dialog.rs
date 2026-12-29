@@ -15,7 +15,7 @@ use super::path_lists::{
 };
 use crate::app::turn::OUTDATED;
 use crate::messages::{ConversationMsg, DesktopMessage};
-use crate::panels::dialog_body;
+use crate::panels::{dialog_body, reason_when};
 use crate::store::{
     CheckpointPreview, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
     WorkbenchStore, WorkbenchStoreStoreFields,
@@ -226,6 +226,11 @@ pub(super) fn build_checkpoint_restore_dialog(
     // Then only the messages are left.
     let restores_nothing =
         move |preview: &CheckpointPreview| preview.changes.is_empty() && anyway().is_empty();
+    let nothing_chosen = move || {
+        let rewinds = overlays.checkpoint_restore_rewind_conversation().get();
+        preview()
+            .is_some_and(|preview| restores_nothing(&preview) && !(preview.can_rewind() && rewinds))
+    };
     let rewind = when(
         move || preview().is_some_and(|preview| preview.can_rewind()),
         move || {
@@ -282,12 +287,8 @@ pub(super) fn build_checkpoint_restore_dialog(
                 }
             })
             .kind(ButtonKind::Primary)
-            .disabled(move || {
-                let rewinds = overlays.checkpoint_restore_rewind_conversation().get();
-                preview().is_none_or(|preview| {
-                    restores_nothing(&preview) && !(preview.can_rewind() && rewinds)
-                })
-            })
+            .disabled(move || preview().is_none() || nothing_chosen())
+            .disabled_reason(move || reason_when(nothing_chosen(), "没有可以还原的内容"))
             .on_cx(move |_, _: &Activate, cx| {
                 let turn_id = overlays.checkpoint_restore_turn_id().get_untracked();
                 let rewind_conversation = overlays

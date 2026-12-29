@@ -16,6 +16,7 @@ use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
 
 use crate::messages::{ConversationMsg, ShellMsg};
 use crate::panels::conversation::build_workplace_menu;
+use crate::panels::reason_when;
 use crate::store::{
     ConversationStoreStoreFields, LiveStreamStoreStoreFields, SettingsStoreStoreFields,
     ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
@@ -419,19 +420,25 @@ fn build_context_ring_popover(store: Store<WorkbenchStore>) -> impl IntoView {
                 conv.timeline().telemetry_cost_label().get()
             });
 
+            let compact_blocked = move || {
+                let active_conversation = shell.active_conversation_id().get();
+                let generating = !active_conversation.is_empty()
+                    && conv
+                        .live()
+                        .generating_conversation_ids()
+                        .get()
+                        .iter()
+                        .any(|id| id == &active_conversation);
+                if generating {
+                    return Arc::from("等这一轮结束后再压缩");
+                }
+                let is_empty = conv.timeline().timeline_entries().is_empty();
+                reason_when(is_empty, "还没有可以压缩的内容")
+            };
             let compact_item = bind_target(
                 widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE))
-                    .disabled(move || {
-                        let active_conversation = shell.active_conversation_id().get();
-                        let generating = !active_conversation.is_empty()
-                            && conv
-                                .live()
-                                .generating_conversation_ids()
-                                .get()
-                                .iter()
-                                .any(|id| id == &active_conversation);
-                        generating || conv.timeline().timeline_entries().is_empty()
-                    })
+                    .disabled(move || !compact_blocked().is_empty())
+                    .disabled_reason(compact_blocked)
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                             ConversationMsg::CompactActiveSession,

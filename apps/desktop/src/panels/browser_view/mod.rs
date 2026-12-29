@@ -31,7 +31,7 @@ use nana_ui::{ButtonKind, CardKind, SplitAxis};
 use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
 use crate::panels::{
     PANEL_INSET_X, centered_empty_slot, compact_single_line_segmented, horizontal_scroll_strip,
-    panel_toolbar, surface_item_card,
+    panel_toolbar, reason_when, surface_item_card,
 };
 use crate::store::{
     BrowserConsoleRowStoreFields, BrowserHostRequestRowStoreFields, BrowserNetworkRowStoreFields,
@@ -99,6 +99,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .with_tooltip("后退"),
             )
             .disabled(move || active_browser_scope(store).is_none())
+            .disabled_reason(move || no_page(store))
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -116,6 +117,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .with_tooltip("前进"),
             )
             .disabled(move || active_browser_scope(store).is_none())
+            .disabled_reason(move || no_page(store))
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -133,6 +135,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .with_tooltip("刷新页面"),
             )
             .disabled(move || active_browser_scope(store).is_none())
+            .disabled_reason(move || no_page(store))
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -179,6 +182,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .trim()
                         .is_empty()
             })
+            .disabled_reason(move || no_browser(store))
             .on_cx(|_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     TerminalBrowserMsg::BrowserHostNavigate,
@@ -194,6 +198,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .with_tooltip("截取当前页面快照"),
             )
             .disabled(move || active_browser_scope(store).is_none())
+            .disabled_reason(move || no_page(store))
             .on_cx(move |_, _: &Activate, cx| {
                 if let Some(scope) = active_browser_scope(store) {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -211,6 +216,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                     .with_tooltip("新建标签页"),
             )
             .disabled(move || !tools.browser().browser_available().get())
+            .disabled_reason(move || no_browser(store))
             .on_cx(|_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     TerminalBrowserMsg::BrowserNewTab,
@@ -484,6 +490,7 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         !tools.browser().browser_available().get()
                             || tools.browser().browser_visible_window_busy().get()
                     })
+                    .disabled_reason(move || no_browser(store))
                     .on_cx(move |_, _: &Activate, cx| {
                         let next_visible =
                             !tools.browser().browser_visible_window().get_untracked();
@@ -505,6 +512,20 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
         divider(),
         content_area,
     ))
+}
+
+pub(super) fn no_browser(store: Store<WorkbenchStore>) -> Arc<str> {
+    let is_missing = !store.tools().browser().browser_available().get();
+    reason_when(is_missing, "没有找到可用的浏览器")
+}
+
+fn no_page(store: Store<WorkbenchStore>) -> Arc<str> {
+    let missing = no_browser(store);
+    if missing.is_empty() {
+        reason_when(active_browser_scope(store).is_none(), "先打开一个网页")
+    } else {
+        missing
+    }
 }
 
 pub(super) fn active_browser_tab_row(

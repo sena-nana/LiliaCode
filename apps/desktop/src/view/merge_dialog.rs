@@ -534,6 +534,9 @@ pub(super) fn build_merge_dialog(
                         })
                         .kind(ButtonKind::Primary)
                         .disabled(move || !merge.get().can_confirm())
+                        .disabled_reason(move || {
+                            Arc::from(merge.get().confirm_blocked().unwrap_or_default())
+                        })
                         .on_cx(|_, _: &Activate, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
                                 WorkplaceMsg::ConfirmMerge,

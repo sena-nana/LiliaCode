@@ -25,7 +25,8 @@ use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::{
-    PANEL_INSET_X, compact_single_line_segmented, panel_toolbar, surface_item_card,
+    PANEL_INSET_X, compact_single_line_segmented, needs_project, panel_toolbar, reason_when,
+    surface_item_card,
 };
 use crate::store::{
     ChangeView, ChangesStoreStoreFields, DiffFileRow, DiffHunkRow, GitBranchDetailRowStoreFields,
@@ -36,6 +37,8 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
+const NAME_COMMIT: &str = "先填写提交说明";
+const NOT_A_REPOSITORY: &str = "这个项目不是 Git 仓库";
 pub(super) const WIDE_DIFF_THRESHOLD_PX: u32 = 580;
 pub(super) const WIDE_DIFF_LIST_WIDTH_PX: f32 = 220.0;
 pub(super) const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
@@ -257,6 +260,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             bind_target(
                 widget(IconButton::tool(tabler::REFRESH, "刷新变更"))
                     .disabled(move || store.shell().active_project_id().get().is_empty())
+                    .disabled_reason(move || needs_project(store))
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshDiff));
                     }),
@@ -530,6 +534,13 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             .iter()
             .any(|e| e.bucket == "Staged")
     };
+    let commit_blocked = move || {
+        if !has_staged_files() && !tools.git().git_commit_amend().get() {
+            return Arc::from("先暂存要提交的文件");
+        }
+        let message = tools.git().draft_commit_message().get();
+        reason_when(message.trim().is_empty(), NAME_COMMIT)
+    };
 
     let commit_bar = when(
         move || {
@@ -631,11 +642,8 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                             .size(ControlSize::Small)
                                             .icon(tabler::GIT_COMMIT),
                                     )
-                                    .disabled(move || {
-                                        tools.git().draft_commit_message().get().trim().is_empty()
-                                            || (!has_staged_files()
-                                                && !tools.git().git_commit_amend().get())
-                                    })
+                                    .disabled(move || !commit_blocked().is_empty())
+                                    .disabled_reason(commit_blocked)
                                     .on_cx(
                                         |_, _: &Activate, cx| {
                                             cx.dispatch_program_all(DesktopMessage::from(
@@ -741,11 +749,8 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                             .size(ControlSize::Small)
                                             .icon(tabler::GIT_COMMIT),
                                     )
-                                    .disabled(move || {
-                                        tools.git().draft_commit_message().get().trim().is_empty()
-                                            || (!has_staged_files()
-                                                && !tools.git().git_commit_amend().get())
-                                    })
+                                    .disabled(move || !commit_blocked().is_empty())
+                                    .disabled_reason(commit_blocked)
                                     .on_cx(
                                         |_, _: &Activate, cx| {
                                             cx.dispatch_program_all(

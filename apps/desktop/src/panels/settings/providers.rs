@@ -276,6 +276,14 @@ fn build_provider_list(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((new_draft_item, saved_items, env_rows))
 }
 
+fn address_problem(address: &str) -> Arc<str> {
+    Arc::from(match address.trim() {
+        "" => "先填写服务地址",
+        address if is_http_url(address) => "",
+        _ => "地址要以 http:// 或 https:// 开头",
+    })
+}
+
 const PROVIDER_LIST_WIDTH: f32 = 240.0;
 const LIMIT_COLUMN_WIDTH: f32 = 112.0;
 const DEFAULT_COLUMN_WIDTH: f32 = 76.0;
@@ -390,6 +398,7 @@ fn build_provider_detail_header(store: Store<WorkbenchStore>) -> impl IntoView {
             settings.provider_test_state().get().is_testing()
                 || !is_http_url(&settings.draft_endpoint().get())
         })
+        .disabled_reason(move || address_problem(&settings.draft_endpoint().get()))
         .on_cx(|_, _: &Activate, cx| {
             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                 SettingsMsg::TestProviderConnection(None),
@@ -582,6 +591,7 @@ fn build_provider_models_section(store: Store<WorkbenchStore>) -> AnyView {
                     settings.provider_models_loading().get()
                         || !is_http_url(&settings.draft_endpoint().get())
                 })
+                .disabled_reason(move || address_problem(&settings.draft_endpoint().get()))
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                         SettingsMsg::FetchProviderModels,
@@ -2162,19 +2172,21 @@ pub(super) fn build_command_isolation_section(store: Store<WorkbenchStore>) -> i
             .get()
             .is_some_and(IsolationSupport::is_available)
     };
+    let unavailable = move || match settings.isolation_support().get()? {
+        support if support.is_available() => None,
+        IsolationSupport::Unavailable(IsolationUnavailableReason::NotInstalled) => {
+            Some("未安装 bubblewrap，安装并重启应用后即可开启")
+        }
+        IsolationSupport::Unavailable(IsolationUnavailableReason::NotPermitted) => {
+            Some("系统设置不允许限制命令，暂时无法开启")
+        }
+        _ => Some("当前系统暂不支持限制命令"),
+    };
     let unavailable_notice = when(
-        move || settings.isolation_support().get().is_some() && !available(),
+        move || unavailable().is_some(),
         move || {
             callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
-                String::from(match settings.isolation_support().get() {
-                    Some(IsolationSupport::Unavailable(
-                        IsolationUnavailableReason::NotInstalled,
-                    )) => "未安装 bubblewrap，安装并重启应用后即可开启",
-                    Some(IsolationSupport::Unavailable(
-                        IsolationUnavailableReason::NotPermitted,
-                    )) => "系统设置不允许限制命令，暂时无法开启",
-                    _ => "当前系统暂不支持限制命令",
-                })
+                String::from(unavailable().unwrap_or_default())
             })
             .quiet()
         },
@@ -2230,7 +2242,8 @@ pub(super) fn build_command_isolation_section(store: Store<WorkbenchStore>) -> i
                         }),
                     target_ids::SETTINGS_ISOLATION_ENABLED,
                 )
-                .disabled(move || !available() && !settings.isolation_enabled().get()),
+                .disabled(move || !available() && !settings.isolation_enabled().get())
+                .disabled_reason(move || Arc::from(unavailable().unwrap_or_default())),
             ),
         unavailable_notice,
         details,

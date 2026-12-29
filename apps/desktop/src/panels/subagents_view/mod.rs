@@ -30,8 +30,8 @@ use crate::panels::settings::{
     danger_small_button, ghost_small_button, primary_small_button, subtle_small_button,
 };
 use crate::panels::{
-    PANEL_INSET_X, centered_empty_slot, nowrap_text, panel_toolbar, scrolled_tabs,
-    single_line_segmented, surface_item_card, truncating_text,
+    PANEL_INSET_X, centered_empty_slot, needs_project, nowrap_text, panel_toolbar, reason_when,
+    scrolled_tabs, single_line_segmented, surface_item_card, truncating_text,
 };
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, SettingsStoreStoreFields,
@@ -89,6 +89,10 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             .size(ControlSize::Small),
                     )
                     .disabled(move || shell.active_conversation_id().get().is_empty())
+                    .disabled_reason(move || {
+                        let is_new = shell.active_conversation_id().get().is_empty();
+                        reason_when(is_new, "这个对话还没有执行记录")
+                    })
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                             CodingMsg::ExportTrajectoryJsonl,
@@ -101,6 +105,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
         bind_target(
             widget(IconButton::tool(tabler::REFRESH, "刷新"))
                 .disabled(move || shell.active_project_id().get().is_empty())
+                .disabled_reason(move || needs_project(store))
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshSubagents));
                 }),

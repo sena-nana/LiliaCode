@@ -213,6 +213,9 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
                     .icon(tabler::ARCHIVE),
             )
             .disabled(move || !tools.git().git_is_repo().get())
+            .disabled_reason(move || {
+                reason_when(!tools.git().git_is_repo().get(), NOT_A_REPOSITORY)
+            })
             .on_cx(|_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     CodingMsg::GitStashPush(None),

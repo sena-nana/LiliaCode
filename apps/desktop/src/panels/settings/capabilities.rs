@@ -18,7 +18,7 @@ use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::project_command::{command_text, kind_label};
-use crate::panels::{single_line_segmented, surface_item_card, truncating_text};
+use crate::panels::{reason_when, single_line_segmented, surface_item_card, truncating_text};
 use crate::store::{
     HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields, SettingsEditor,
     SettingsStoreStoreFields, ShellStoreStoreFields, SkillDetailRowStoreFields,
@@ -1507,6 +1507,9 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                     widget(settings_row_actions_bar()).children((
                         bind_target_dynamic(subtle_small_button("在对话中使用"), use_target)
                             .disabled(move || !skill.enabled().get())
+                            .disabled_reason(move || {
+                                reason_when(!skill.enabled().get(), "先启用这个技能")
+                            })
                             .on_cx(move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                     ConversationMsg::UseSkillInComposer(use_name.clone()),

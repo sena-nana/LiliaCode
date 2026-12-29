@@ -140,6 +140,7 @@ pub(super) fn build_active_viewport_section(store: Store<WorkbenchStore>) -> imp
                                     !tools.browser().browser_available().get()
                                         || tools.browser().browser_visible_window_busy().get()
                                 })
+                                .disabled_reason(move || no_browser(store))
                                 .on_cx(move |_, _: &Activate, cx| {
                                     let next_visible =
                                         !tools.browser().browser_visible_window().get_untracked();

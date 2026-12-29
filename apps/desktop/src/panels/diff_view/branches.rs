@@ -94,6 +94,9 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                     !tools.git().git_is_repo().get()
                         || tools.git().draft_worktree_path().get().trim().is_empty()
                 })
+                .disabled_reason(move || {
+                    reason_when(!tools.git().git_is_repo().get(), NOT_A_REPOSITORY)
+                })
                 .on_cx(move |_, _: &Activate, cx| {
                     let path = tools.git().draft_worktree_path().get_untracked();
                     let branch = tools.git().draft_worktree_branch().get_untracked();

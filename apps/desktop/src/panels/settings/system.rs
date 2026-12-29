@@ -14,7 +14,7 @@ use nana_ui::theme::{SpacingRole, SpacingStep};
 use crate::messages::{
     DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, WorkplaceMsg, WorktreeEnd,
 };
-use crate::panels::{nowrap_text, surface_item_card, truncating_text};
+use crate::panels::{nowrap_text, reason_when, surface_item_card, truncating_text};
 use crate::store::{
     ComposerStoreStoreFields, ContextProviderRowStoreFields, ConversationStoreStoreFields,
     MigrationRunRowStoreFields, PromptLayerRowStoreFields, RemoteDeviceRowStoreFields,
@@ -318,6 +318,13 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 !shell.remote_host_enabled().get()
                                     || !shell.remote_pairing_uri().get().is_empty()
                             })
+                            .disabled_reason(move || {
+                                if !shell.remote_host_enabled().get() {
+                                    return Arc::from("先开启远程控制");
+                                }
+                                let is_pairing = !shell.remote_pairing_uri().get().is_empty();
+                                reason_when(is_pairing, "正在等待手机扫码")
+                            })
                             .on_cx(|_, _: &Activate, cx| {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                     ShellMsg::RemoteStartPairing,
@@ -328,6 +335,10 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 target_ids::SETTINGS_REMOTE_CANCEL_PAIRING,
                             )
                             .disabled(move || shell.remote_pairing_uri().get().is_empty())
+                            .disabled_reason(move || {
+                                let is_idle = shell.remote_pairing_uri().get().is_empty();
+                                reason_when(is_idle, "还没有开始配对")
+                            })
                             .on_cx(|_, _: &Activate, cx| {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                     ShellMsg::RemoteCancelPairing,
@@ -338,6 +349,10 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                                 target_ids::SETTINGS_REMOTE_COPY_PAIRING_URI,
                             )
                             .disabled(move || shell.remote_pairing_uri().get().is_empty())
+                            .disabled_reason(move || {
+                                let is_idle = shell.remote_pairing_uri().get().is_empty();
+                                reason_when(is_idle, "还没有开始配对")
+                            })
                             .on_cx(|_, _: &Activate, cx| {
                                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                     SettingsMsg::CopyRemotePairingUri,

@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 use nana_ui::CardKind;
 use nana_ui::runtime::view::{
-    AnyView, El, IntoProp, IntoView, dynamic, node_ref, on_mount, signal, status_badge,
-    watch_effect, widget,
+    AnyView, El, IntoProp, IntoView, Store, StorePath, dynamic, node_ref, on_mount, signal,
+    status_badge, watch_effect, widget,
 };
 use nana_ui::runtime::{
     AlignSpec, AppContext, Card, ControlSize, ElevationRole, Entity, FlexDirection, JustifySpec,
@@ -46,7 +46,9 @@ use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken, TypeRole, space, type_scale,
 };
 
-use crate::store::ConversationAttention;
+use crate::store::{
+    ConversationAttention, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+};
 
 pub(crate) const CHAT_CONTENT_MAX_WIDTH: f32 = 760.0;
 /// Trailing mark of a session row: what it waits for, that it runs, or that it has news.
@@ -261,6 +263,16 @@ pub(crate) fn line_count(text: String, color: SemanticColorRole) -> El<Text> {
             .nowrap(true),
     )
     .flex_shrink(0.0)
+}
+
+/// `reason` while `applies`, for a control that cannot be used then.
+pub(crate) fn reason_when(applies: bool, reason: &'static str) -> Arc<str> {
+    Arc::from(if applies { reason } else { "" })
+}
+
+pub(crate) fn needs_project(store: Store<WorkbenchStore>) -> Arc<str> {
+    let is_missing = store.shell().active_project_id().get().is_empty();
+    reason_when(is_missing, "先打开一个项目")
 }
 
 pub(crate) fn composer_card_with_focus(focused: bool) -> Card {

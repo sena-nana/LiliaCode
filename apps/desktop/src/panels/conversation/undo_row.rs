@@ -8,6 +8,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, ThemeToken, TypeRole};
 
 use crate::messages::{ConversationMsg, DesktopMessage};
+use crate::panels::reason_when;
 use crate::store::{
     ConversationStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, active_conversation_capabilities, row_before_undo,
@@ -155,6 +156,10 @@ fn undo_row(store: Store<WorkbenchStore>, undo: &StoredUndo, is_last: bool) -> i
                 .disabled(move || {
                     super::is_active_conversation_running(store)
                         || store.conversation().undos().with(|undos| undos.is_busy)
+                })
+                .disabled_reason(move || {
+                    let is_running = super::is_active_conversation_running(store);
+                    reason_when(is_running, "等这一轮结束后再撤回")
                 })
                 .on_cx(move |_, _: &Activate, cx| {
                     let undo_id = undo_id.clone();

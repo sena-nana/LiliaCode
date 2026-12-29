@@ -124,19 +124,37 @@ impl MergeStore {
 
     /// Whether the chosen way out is open right now.
     pub fn can_confirm(&self) -> bool {
-        !self.busy
-            && self.publish_blocked().is_none()
-            && self.overview.as_ref().is_some_and(|overview| {
-                overview.uncommitted_files.is_empty()
-                    && match self.target {
-                        MergeTarget::BaseBranch => overview
-                            .preflight
-                            .as_ref()
-                            .is_ok_and(|preflight| preflight.can_merge()),
-                        MergeTarget::PullRequest => !self.pull_request_title.trim().is_empty(),
-                        MergeTarget::Push => true,
-                    }
-            })
+        !self.busy && self.overview.is_some() && self.confirm_blocked().is_none()
+    }
+
+    /// What keeps the chosen way out closed, once it is known what there is to take out.
+    pub fn confirm_blocked(&self) -> Option<String> {
+        let overview = self.overview.as_ref()?;
+        if let Some(blocked) = self.publish_blocked() {
+            return Some(blocked);
+        }
+        if !overview.uncommitted_files.is_empty() {
+            return Some(String::from("先提交还没有提交的文件"));
+        }
+        match self.target {
+            MergeTarget::Push => None,
+            MergeTarget::PullRequest => self
+                .pull_request_title
+                .trim()
+                .is_empty()
+                .then(|| String::from("先填写标题")),
+            MergeTarget::BaseBranch => match &overview.preflight {
+                Err(reason) => Some(reason.clone()),
+                Ok(preflight) if preflight.can_merge() => None,
+                Ok(preflight) if !preflight.conflicts.is_empty() => {
+                    Some(format!("先处理与 {} 的冲突", overview.base_branch))
+                }
+                Ok(preflight) if !preflight.blocking_files.is_empty() => {
+                    Some(String::from("先处理当前目录中没有提交的改动"))
+                }
+                Ok(_) => Some(format!("没有需要合入 {} 的提交", overview.base_branch)),
+            },
+        }
     }
 
     /// Fills in the text for a new pull request, unless the user changed what was filled in for the

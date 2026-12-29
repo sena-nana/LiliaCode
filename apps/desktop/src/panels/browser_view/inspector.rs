@@ -220,6 +220,7 @@ fn build_browser_console_pane(store: Store<WorkbenchStore>) -> impl IntoView {
                             .trim()
                             .is_empty()
                 })
+                .disabled_reason(move || no_browser(store))
                 .on_cx(move |_, _: &Activate, cx| {
                     let expr = tools.browser().browser_console_input().get_untracked();
                     if !expr.trim().is_empty() {
