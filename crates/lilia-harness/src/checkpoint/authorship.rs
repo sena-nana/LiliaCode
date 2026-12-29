@@ -9,11 +9,38 @@ use super::{MoveRecord, PreTurnFileState};
 /// A file keeps its size and time when it is moved, so that its state tells one that a turn wrote
 /// from one with the same content that somebody else wrote.
 #[derive(Default)]
+struct Versions(HashMap<String, HashSet<Option<String>>>);
+
+impl Versions {
+    fn key(state: &EntryState) -> Option<(String, Option<String>)> {
+        match state {
+            EntryState::File { state, sha256 } => Some((state.clone(), sha256.clone())),
+            _ => Some((state.fingerprint()?, None)),
+        }
+    }
+
+    fn insert(&mut self, state: &EntryState) {
+        if let Some((state, content)) = Self::key(state) {
+            self.0.entry(state).or_default().insert(content);
+        }
+    }
+
+    /// The content of large files is not known, nor that of any file once there is too much of it.
+    fn contains(&self, state: &EntryState) -> bool {
+        Self::key(state).is_some_and(|(state, content)| {
+            self.0.get(&state).is_some_and(|known| {
+                content.is_none() || known.contains(&None) || known.contains(&content)
+            })
+        })
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Authorship {
     /// What the turns to be undone wrote.
-    written: HashSet<EntryState>,
+    written: Versions,
     written_contents: HashSet<String>,
-    found: HashSet<EntryState>,
+    found: Versions,
     /// Fingerprints of what they had found and did not write.
     found_contents: HashSet<String>,
 }
@@ -81,14 +108,14 @@ impl Authorship {
         let is_own = self.written.contains(found)
             || is_as_expected && self.written_contents.contains(&content);
         if !is_own {
-            self.found.insert(found.clone());
+            self.found.insert(found);
             self.found_contents.insert(content);
         }
     }
 
     fn write(&mut self, left: &EntryState) {
         if let Some(content) = left.fingerprint().filter(|_| !self.found.contains(left)) {
-            self.written.insert(left.clone());
+            self.written.insert(left);
             self.written_contents.insert(content);
         }
     }

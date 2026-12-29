@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -396,7 +397,8 @@ pub(super) fn make_link(target: &Path, link: &Path) -> std::io::Result<()> {
 
 /// What a file or link holds.
 pub(super) enum Content {
-    File(Vec<u8>),
+    /// With its hash.
+    File(Vec<u8>, String),
     /// Too large to be read; the copy in the checkpoint.
     Kept(PathBuf),
     Link(String),
@@ -407,7 +409,7 @@ pub(super) enum Content {
 impl Content {
     pub(super) fn is_at(&self, path: &Path) -> bool {
         match self {
-            Self::File(bytes) => {
+            Self::File(bytes, _) => {
                 fs::symlink_metadata(path)
                     .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
                     && fs::read(path).is_ok_and(|now| now == *bytes)
@@ -421,7 +423,7 @@ impl Content {
 
     pub(super) fn fingerprint(&self) -> String {
         match self {
-            Self::File(bytes) => sha256_hex(bytes),
+            Self::File(_, sha256) => sha256.clone(),
             Self::Kept(copy) => fingerprint_at(copy).unwrap_or_default(),
             Self::Link(target) => link_fingerprint(target),
             Self::Lost(state) => state.clone(),
@@ -431,7 +433,7 @@ impl Content {
     /// Makes `path`, where nothing is.
     pub(super) fn write(&self, path: &Path) -> std::io::Result<()> {
         match self {
-            Self::File(bytes) => {
+            Self::File(bytes, _) => {
                 let mut file = File::create_new(path)?;
                 file.write_all(bytes)?;
                 file.sync_all()
@@ -445,16 +447,80 @@ impl Content {
 
 /// Like [`Content::fingerprint`]; `None` if `path` is something else.
 pub(super) fn fingerprint_at(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
+    read_fingerprint(path, &fs::symlink_metadata(path).ok()?)
+}
+
+fn read_fingerprint(path: &Path, meta: &fs::Metadata) -> Option<String> {
     if meta.is_file() {
         return if meta.len() <= MAX_CHECKPOINT_FILE_BYTES {
             fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
         } else {
-            Some(file_state(&meta))
+            Some(file_state(meta))
         };
     }
     let target = fs::read_link(path).ok()?;
     Some(link_fingerprint(target.to_str()?))
+}
+
+/// What a file or link holds now.
+#[derive(Clone)]
+pub(super) struct Now {
+    pub(super) len: u64,
+    /// See [`fingerprint_at`].
+    pub(super) content: String,
+    /// See [`file_state`]. Checkpoints name files by it whose content they did not read.
+    pub(super) state: String,
+}
+
+impl Now {
+    pub(super) fn is_in(&self, fingerprints: &HashSet<String>) -> bool {
+        fingerprints.contains(&self.content) || fingerprints.contains(&self.state)
+    }
+
+    pub(super) fn has(&self, fingerprint: &str) -> bool {
+        self.content == fingerprint || self.state == fingerprint
+    }
+}
+
+/// Looks at each file once, and reads it only for its content.
+#[derive(Default)]
+pub(super) struct Contents(RefCell<HashMap<PathBuf, Option<Seen>>>);
+
+struct Seen {
+    meta: fs::Metadata,
+    now: OnceCell<Option<Now>>,
+}
+
+impl Contents {
+    pub(super) fn at(&self, path: &Path) -> Option<Now> {
+        self.see(path, |seen| {
+            let read = || {
+                Some(Now {
+                    len: seen.meta.len(),
+                    content: read_fingerprint(path, &seen.meta)?,
+                    state: file_state(&seen.meta),
+                })
+            };
+            seen.now.get_or_init(read).clone()
+        })?
+    }
+
+    pub(super) fn len(&self, path: &Path) -> Option<u64> {
+        self.see(path, |seen| seen.meta.len())
+    }
+
+    fn see<T>(&self, path: &Path, look: impl FnOnce(&Seen) -> T) -> Option<T> {
+        if let Some(seen) = self.0.borrow().get(path) {
+            return seen.as_ref().map(look);
+        }
+        let seen = fs::symlink_metadata(path).ok().map(|meta| Seen {
+            meta,
+            now: OnceCell::new(),
+        });
+        let out = seen.as_ref().map(look);
+        self.0.borrow_mut().insert(path.to_path_buf(), seen);
+        out
+    }
 }
 
 /// Not the same after a file was changed.

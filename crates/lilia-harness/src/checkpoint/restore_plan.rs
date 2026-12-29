@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use super::entries::{
-    Content, exists, file_state, files_in, fingerprint_at, is_in, is_in_any, is_real_dir,
-    is_same_entry, overlap, place, rebase, renamed, slashed,
+    Content, Contents, Now, exists, file_state, files_in, fingerprint_at, have_same_content, is_in,
+    is_in_any, is_real_dir, is_same_entry, overlap, place, rebase, renamed, slashed,
 };
 use super::ownership::{EntryState, OthersWork, Return};
 use super::{
@@ -48,6 +49,9 @@ pub(super) struct RestorePlan {
     pub(super) known: BTreeSet<String>,
     /// Fingerprints of what the turns had found and did not write.
     pub(super) found: HashSet<String>,
+    /// Where something of others would come back that something else takes the place of.
+    pub(super) superseded: BTreeMap<String, Content>,
+    pub(super) contents: Rc<Contents>,
     /// By their old names, the present ones of the files that commands have moved. In the finished
     /// plan, both as they are after the moves.
     pub(super) moved_by_commands: BTreeMap<String, String>,
@@ -100,11 +104,10 @@ impl KeptGroup {
         self.places.iter().any(|place| is_in(path, place))
     }
 
-    fn is_of(&self, content: &str) -> bool {
-        let is_target = |target: &Content| target.fingerprint() == content;
-        self.replaced.contains(content)
-            || self.found.contains(content)
-            || self.targets.values().flatten().any(is_target)
+    fn is_of(&self, content: &Now) -> bool {
+        let is_target = |target: &Content| content.has(&target.fingerprint());
+        let mut known = self.replaced.iter().chain(&self.found);
+        known.any(|known| content.has(known)) || self.targets.values().flatten().any(is_target)
     }
 
     /// The files that came to the folder `path` since it was moved, but not by the conversation.
@@ -225,6 +228,7 @@ impl RestorePlan {
 
     fn rename(&mut self, old: &str, new: &str) {
         rename_keys(&mut self.files, old, new);
+        rename_keys(&mut self.superseded, old, new);
         for paths in [&mut self.dir_removals, &mut self.unsure, &mut self.gone] {
             let names = std::mem::take(paths).into_iter();
             *paths = names.map(|path| renamed(&path, old, new)).collect();
@@ -447,7 +451,9 @@ impl RestorePlan {
                 .cloned()
                 .collect();
             for path in in_the_way {
-                self.files.remove(&path);
+                if let Some(target) = self.files.remove(&path).flatten() {
+                    self.superseded.insert(path.clone(), target);
+                }
                 if self
                     .existing(root, &path)
                     .is_some_and(|place| !is_real_dir(&place))
@@ -472,9 +478,9 @@ impl RestorePlan {
         }
     }
 
-    /// Whether something at or in `path` is held. What it belongs to then stays together with it.
+    /// Whether something in the way of `path` is held. What it belongs to then stays together with it.
     fn join_held(&mut self, path: &str) -> bool {
-        let is_there = |now: &&String| is_in(&self.then_at(now), path);
+        let is_there = |now: &&String| overlap(self.then_at(now), path);
         let held: Vec<_> = self.held.keys().filter(is_there).cloned().collect();
         for owner in held.iter().filter_map(|now| self.held[now].as_ref()) {
             let kept = self.kept.iter_mut().find(|kept| kept.has_place_of(owner));
@@ -494,12 +500,15 @@ impl RestorePlan {
         originals.extend(self.last_copies(root));
         let held = self.clear.iter().filter_map(|now| {
             let is_forced = self.forced.iter().any(|forced| is_in(now, forced));
-            let content = fingerprint_at(&place(root, now)?).filter(|_| !is_forced)?;
+            let content = self
+                .contents
+                .at(&place(root, now)?)
+                .filter(|_| !is_forced)?;
             let is_wanted = self
                 .wanted
                 .as_ref()
                 .is_none_or(|wanted| wanted.contains(now));
-            let is_copy = originals.contains(&content) || self.not_written.contains(&content);
+            let is_copy = content.is_in(&originals) || content.is_in(&self.not_written);
             let owner = self.kept.iter().find(|kept| kept.is_of(&content));
             let owner = owner.and_then(|kept| kept.places.first().cloned());
             (is_copy || !is_wanted).then(|| (now.clone(), owner))
@@ -527,37 +536,92 @@ impl RestorePlan {
         if self.found.is_empty() {
             return HashSet::new();
         }
-        let content_at = |path: &String| fingerprint_at(&place(root, path)?);
-        let replaced = self.files.iter().filter_map(|(path, target)| {
-            let content = content_at(&self.now_at(path)?)?;
-            let is_same = target
-                .as_ref()
-                .is_some_and(|target| target.fingerprint() == content);
-            (!is_same).then_some(content)
+        let mut last = Sought::new();
+        let mut staying = HashSet::new();
+        let planned = self.files.iter().filter_map(|(path, target)| {
+            let place = place(root, &self.now_at(path)?)?;
+            Some((self.contents.at(&place)?, place, target.as_ref()))
         });
-        let mut last: HashSet<String> = replaced
-            .chain(self.clear.iter().filter_map(content_at))
-            .filter(|content| self.found.contains(content))
-            .collect();
-        for target in self.files.values().flatten() {
-            last.remove(&target.fingerprint());
+        let cleared = self.clear.iter().filter_map(|path| {
+            let place = place(root, path)?;
+            Some((self.contents.at(&place)?, place, None))
+        });
+        for (now, place, target) in planned.chain(cleared) {
+            if now.len <= MAX_CHECKPOINT_FILE_BYTES
+                && target.is_some_and(|target| now.has(&target.fingerprint()))
+            {
+                staying.insert(now.content);
+            } else if now.is_in(&self.found) {
+                let (_, places) = last.entry(now.content).or_insert((now.len, Vec::new()));
+                places.push(place);
+            }
         }
-        if last.is_empty() {
-            return last;
+        last.retain(|content, _| !staying.contains(content));
+        self.remove_staying(root, &mut last);
+        last.into_keys().collect()
+    }
+
+    /// Whether `target`, which the turns had found, would not be anywhere after this plan.
+    fn is_last_copy(&self, root: &Path, target: &Content) -> bool {
+        let (len, places) = match target {
+            Content::File(bytes, _) => (bytes.len() as u64, Vec::new()),
+            Content::Kept(copy) => {
+                let len = fs::symlink_metadata(copy).map_or(0, |meta| meta.len());
+                (len, vec![copy.clone()])
+            }
+            Content::Link(_) | Content::Lost(_) => return false,
+        };
+        let content = target.fingerprint();
+        self.found.contains(&content) && {
+            let mut sought = Sought::from([(content, (len, places))]);
+            self.remove_staying(root, &mut sought);
+            !sought.is_empty()
+        }
+    }
+
+    /// Removes from `sought` what this plan restores or leaves in a file that the conversation or
+    /// this plan has to do with.
+    fn remove_staying(&self, root: &Path, sought: &mut Sought) {
+        for target in self.files.values().flatten() {
+            let content = target.fingerprint();
+            let is_same = |(_, places): &(u64, Vec<PathBuf>)| match target {
+                Content::Kept(copy) => is_copy_of(copy, places),
+                Content::File(..) | Content::Link(_) => true,
+                Content::Lost(_) => false,
+            };
+            if sought.get(&content).is_some_and(is_same) {
+                sought.remove(&content);
+            }
+        }
+        if sought.is_empty() {
+            return;
         }
         let kept = self.kept.iter().flat_map(|kept| &kept.places);
-        let kept = kept.filter_map(|path| files_in(&self.existing(root, path)?).ok());
-        let kept = kept
-            .flatten()
-            .filter_map(|file| slashed(file.strip_prefix(root).ok()?));
-        let mut staying: BTreeSet<String> = kept.chain(self.known.iter().cloned()).collect();
-        staying.retain(|now| {
-            !self.clear.contains(now) && !self.files.contains_key(&self.then_at(now))
-        });
-        for content in staying.iter().filter_map(content_at) {
-            last.remove(&content);
+        let folders: BTreeSet<PathBuf> = kept
+            .chain(self.moves.iter().map(|(_, to)| to))
+            .filter_map(|path| self.existing(root, path))
+            .collect();
+        let inside = folders.iter().filter_map(|place| files_in(place).ok());
+        let known = self.known.iter().filter_map(|path| place(root, path));
+        let clear: HashSet<&String> = self.clear.iter().collect();
+        for path in inside.flatten().chain(known) {
+            let len = self.contents.len(&path);
+            if !sought.values().any(|(sought, _)| Some(*sought) == len) {
+                continue;
+            }
+            let name = path.strip_prefix(root).ok().and_then(slashed);
+            let is_staying = |name: String| {
+                !clear.contains(&name) && !self.files.contains_key(&self.then_at(&name))
+            };
+            if name.is_some_and(is_staying)
+                && let Some(now) = self.contents.at(&path)
+                && let Some((_, places)) = sought.get(&now.content)
+                && !places.iter().any(|place| is_same_entry(place, &path))
+                && (now.len <= MAX_CHECKPOINT_FILE_BYTES || is_copy_of(&path, places))
+            {
+                sought.remove(&now.content);
+            }
         }
-        last
     }
 
     /// Finds what is no longer in a folder that was moved and is called `dir` at this point.
@@ -646,9 +710,10 @@ impl RestorePlan {
                 self.dir_removals.remove(path);
             }
             let target = match state {
-                PreTurnFileState::Existed { bytes_blob, sha256 } => Some(Content::File(read_blob(
-                    turn_dir, path, bytes_blob, sha256,
-                )?)),
+                PreTurnFileState::Existed { bytes_blob, sha256 } => Some(Content::File(
+                    read_blob(turn_dir, path, bytes_blob, sha256)?,
+                    sha256.to_ascii_lowercase(),
+                )),
                 PreTurnFileState::ExistedLarge { bytes_blob, state } => {
                     let copy = resolve_blob_path(turn_dir, bytes_blob)?;
                     // It may have changed through another name of the same file.
@@ -792,6 +857,11 @@ impl RestorePlan {
             }
         }
         self.hold_back(root);
+        for (path, target) in std::mem::take(&mut self.superseded) {
+            if self.is_last_copy(root, &target) {
+                self.not_undone.insert(path);
+            }
+        }
         for path in std::mem::take(&mut self.gone) {
             if !matches!(self.files.get(&path), Some(Some(_))) {
                 self.not_undone.insert(path);
@@ -947,8 +1017,8 @@ impl RestorePlan {
         let is_copy = |path: &String| {
             let place = self.existing(root, path);
             place
-                .and_then(|place| fingerprint_at(&place))
-                .is_some_and(|content| kept.replaced.contains(&content))
+                .and_then(|place| self.contents.at(&place))
+                .is_some_and(|now| kept.replaced.iter().any(|content| now.has(content)))
         };
         !kept.replaced.is_empty()
             && kept.moves.is_empty()
@@ -1084,15 +1154,17 @@ impl RestorePlan {
             let is_in_forced = |path: &String| self.forced.iter().any(|forced| is_in(path, forced));
             is_in_forced(path) || self.now_at(path).is_some_and(|now| is_in_forced(&now))
         };
-        let copies: Vec<(String, String)> = self
+        let copies: Vec<(String, Now)> = self
             .files
             .iter()
             .filter_map(|(path, target)| {
-                let content = fingerprint_at(&self.existing(root, path)?)?;
+                let content = self.contents.at(&self.existing(root, path)?)?;
                 let is_wanted = match target {
-                    Some(target) => originals.contains(&content) && target.fingerprint() != content,
-                    None => originals.contains(&content) || self.not_written.contains(&content),
-                } || last_copies.contains(&content) && !is_forced(path);
+                    Some(target) => {
+                        content.is_in(&originals) && !content.has(&target.fingerprint())
+                    }
+                    None => content.is_in(&originals) || content.is_in(&self.not_written),
+                } || last_copies.contains(&content.content) && !is_forced(path);
                 is_wanted.then(|| (path.clone(), content))
             })
             .collect();
@@ -1105,7 +1177,7 @@ impl RestorePlan {
                 // Without it nothing would hold the copy back.
                 kept.places.insert(path.clone());
                 kept.found.extend(not_written);
-            } else if last_copies.contains(&content) {
+            } else if last_copies.contains(&content.content) {
                 let reason = KeptReason::ChangedSince;
                 let mut kept = KeptGroup::new(path.clone(), reason, BTreeSet::new());
                 kept.targets.insert(path.clone(), held_back);
@@ -1144,6 +1216,16 @@ impl RestorePlan {
                 .iter()
                 .any(|path| place(root, path).is_some_and(|path| is_real_dir(&path)))
     }
+}
+
+/// Contents by their fingerprints, each with its size and the places in which a copy does not count.
+type Sought = BTreeMap<String, (u64, Vec<PathBuf>)>;
+
+/// Whether the large file `path` holds the same as all of `places`. Their fingerprints only tell
+/// size and time.
+fn is_copy_of(path: &Path, places: &[PathBuf]) -> bool {
+    let mut places = places.iter();
+    places.all(|place| have_same_content(path, place).unwrap_or(false))
 }
 
 /// What `path` was called before `moves`. `None` if it was moved away.
@@ -1186,7 +1268,7 @@ pub(super) fn preview_change(
         (now, target) => now.is_none() && target.is_none(),
     };
     let text = |content: &Content| match content {
-        Content::File(bytes) => Some(bytes.clone()),
+        Content::File(bytes, _) => Some(bytes.clone()),
         Content::Kept(_) | Content::Lost(_) | Content::Link(_) => None,
     };
     let before = now.as_deref().and_then(|now| {

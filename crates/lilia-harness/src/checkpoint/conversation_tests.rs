@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use lilia_plugin_workspace::WorkspaceSandbox;
@@ -1082,6 +1083,71 @@ fn what_the_turn_wrote_is_undone_wherever_its_commands_moved_it() {
 }
 
 #[test]
+fn a_file_of_the_turn_goes_although_a_folder_that_moves_back_holds_the_same() {
+    let shared = Shared::new(&[("pkg/__init__.py", ""), ("pkg/a", "a")]);
+    shared.rename(A, "pkg", "lib");
+    shared.write(A, "new/__init__.py", "");
+    assert_eq!(shared.undo(A), []);
+    shared.assert_files(&[("pkg/__init__.py", ""), ("pkg/a", "a")]);
+}
+
+#[test]
+fn a_large_file_is_no_copy_of_one_with_the_same_size_and_time() {
+    let at = SystemTime::now() - Duration::from_secs(60);
+    for is_copy in [false, true] {
+        let shared = Shared::new(&[]);
+        let put = |path: &str, last: &[u8]| {
+            shared.put(path, "");
+            let mut file = File::create(shared.path(path)).expect("create");
+            file.set_len(MAX_CHECKPOINT_FILE_BYTES).expect("size");
+            file.seek(SeekFrom::End(0)).expect("seek");
+            file.write_all(last).expect("write");
+            file.set_modified(at).expect("time");
+        };
+        put("x", b"1");
+        shared.command(A, || {
+            fs::rename(shared.path("x"), shared.path("y")).expect("rename");
+            put("c", b"2");
+        });
+        put("c", if is_copy { b"1" } else { b"3" });
+
+        shared.undo(A);
+        assert!(shared.path("x").exists());
+        assert_eq!(shared.path("c").exists(), !is_copy);
+    }
+}
+
+#[test]
+fn what_the_turn_moved_is_undone_in_a_project_too_large_to_read() {
+    let shared = Shared::new(&[]);
+    for number in 0..120 {
+        shared.put(&number.to_string(), "");
+    }
+    let before = shared.files();
+    shared.command(A, || shared.put("d/f", "by A"));
+    shared.rename(A, "d/f", "e/f");
+    assert_eq!(shared.undo(A), []);
+    assert_eq!(shared.files(), before);
+}
+
+#[test]
+fn what_is_restored_anyway_tells_what_it_could_not_bring_back() {
+    let shared = Shared::new(&[("f", "old")]);
+    shared.rename(A, "f", "g");
+    shared.put("f", "by the user");
+    shared.command(A, || shared.remove("f"));
+    let before = shared.files();
+
+    let kept = shared.preview(A).kept;
+    let all: Vec<_> = kept.iter().map(anyway).collect();
+    let result = shared.restore(A, &all).expect("restore anyway");
+    shared.assert_files(&[("f", "old")]);
+    assert_eq!(result.not_undone, ["f"]);
+    assert_eq!(shared.take_back("a"), Vec::<String>::new());
+    assert_eq!(shared.files(), before);
+}
+
+#[test]
 fn an_undo_right_after_the_work_of_another_can_be_taken_back() {
     let shared = Shared::new(&[]);
     shared.write(B, "f", "by B");
@@ -1105,4 +1171,26 @@ fn an_undo_right_after_the_work_of_another_can_be_taken_back() {
 
     assert_eq!(shared.take_back("a"), Vec::<String>::new());
     assert_eq!(shared.files(), before);
+}
+
+#[test]
+fn what_a_command_moved_to_the_name_of_a_moved_folder_stays() {
+    let shared = Shared::new(&[("d/g", "g"), ("e/f", "f")]);
+    shared.rename(A, "d/g", "d/s");
+    let rename = |from: &str, to: &str| {
+        shared.command(A, || {
+            fs::rename(shared.path(from), shared.path(to)).expect("rename");
+        });
+    };
+    rename("e/f", "d/g");
+    rename("d", "h");
+    shared.put("e/f", "by the user");
+    rename("e/f", "d");
+    let before = shared.files();
+    let kept = shared.restore(A, &[]).expect("restore").kept;
+    assert_eq!(shared.files(), before);
+    assert!(
+        kept.iter()
+            .any(|kept| kept.others.contains(&"d".to_owned()))
+    );
 }

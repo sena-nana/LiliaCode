@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +29,7 @@ mod running_calls;
 mod tests;
 mod undo_store;
 
-use entries::{Root, copy_tree, exists, file_state, is_in, is_real_dir, rebase, slashed};
+use entries::{Contents, Root, copy_tree, exists, file_state, is_in, is_real_dir, rebase, slashed};
 pub(crate) use left_files::LeftFile;
 use ownership::{
     EntryState, MoveKey, OthersWork, Return, Touch, Touches, Trail, TurnPlan, add_touch,
@@ -1009,11 +1010,14 @@ impl WorkspaceCheckpointStore {
 
         let root = sandbox.root();
         let owner = (conversation_id, session_id);
-        let plan = self.build_cascading_restore_plan(root, owner, turn_id, Vec::new())?;
+        let contents = Rc::default();
+        let plan =
+            self.build_cascading_restore_plan(root, owner, turn_id, Vec::new(), &contents)?;
         let mut kept = plan.kept_paths(root);
         if !kept.is_empty() {
             let forced = places_of(&plan, kept.iter().map(|(_, group)| *group));
-            let plan = self.build_cascading_restore_plan(root, owner, turn_id, forced)?;
+            let plan =
+                self.build_cascading_restore_plan(root, owner, turn_id, forced, &contents)?;
             let is_kept = |path: &str| kept.iter().any(|(_, group)| plan.is_at_kept(group, path));
             let changes = plan.changes(root, &preview_contents(root, &plan, is_kept));
             for (kept, group) in &mut kept {
@@ -1123,7 +1127,8 @@ impl WorkspaceCheckpointStore {
         let held = self.running_calls.hold(root);
         let mut not_undone = finish_interrupted(&undo_dir, Some(root))?.unwrap_or_default();
         let owner = (conversation_id, session_id);
-        let mut plan = self.build_cascading_restore_plan(root, owner, turn_id, Vec::new())?;
+        let mut plan =
+            self.build_cascading_restore_plan(root, owner, turn_id, Vec::new(), &Rc::default())?;
         if !anyway.is_empty() {
             plan = self.force(plan, root, owner, turn_id, anyway)?;
         }
@@ -1194,7 +1199,8 @@ impl WorkspaceCheckpointStore {
         shown.extend(groups.iter().flat_map(|group| group.places()).cloned());
         let shown_now = |path: &String| shown.iter().any(|shown| is_in(path, shown));
         let forced = places_of(&plan, groups.into_iter());
-        let plan = self.build_cascading_restore_plan(root, owner, turn_id, forced)?;
+        let contents = &plan.contents;
+        let plan = self.build_cascading_restore_plan(root, owner, turn_id, forced, contents)?;
         match plan.changed_now(root).iter().find(|path| !shown_now(path)) {
             Some(path) => Err(changed_since_preview(path)),
             None => Ok(plan),
@@ -1402,11 +1408,12 @@ impl WorkspaceCheckpointStore {
         owner: (&str, &str),
         turn_id: &str,
         forced: Vec<String>,
+        contents: &Rc<Contents>,
     ) -> Result<RestorePlan, HarnessError> {
         let mut held = BTreeMap::new();
         loop {
             let forced = forced.clone();
-            let mut plan = self.plan_restore(root, owner, turn_id, forced, held)?;
+            let mut plan = self.plan_restore(root, owner, turn_id, (forced, held), contents)?;
             let more = plan.cleared_to_hold(root);
             held = std::mem::take(&mut plan.held);
             let known = held.len();
@@ -1422,8 +1429,8 @@ impl WorkspaceCheckpointStore {
         root: &Path,
         (conversation_id, session_id): (&str, &str),
         turn_id: &str,
-        forced: Vec<String>,
-        held: BTreeMap<String, Option<String>>,
+        (forced, held): (Vec<String>, BTreeMap<String, Option<String>>),
+        contents: &Rc<Contents>,
     ) -> Result<RestorePlan, HarnessError> {
         let manifests = self.load_sorted_session_manifests(session_id)?;
         let Some(target_idx) = manifests.iter().position(|m| m.turn_id == turn_id) else {
@@ -1449,6 +1456,7 @@ impl WorkspaceCheckpointStore {
             forced,
             others,
             held,
+            contents: Rc::clone(contents),
             ..RestorePlan::default()
         };
         for (size, lost_at) in cascade.iter().flat_map(|manifest| &manifest.lost_sizes) {
