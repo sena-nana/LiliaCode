@@ -1042,7 +1042,8 @@ impl LiliaDesktopApp {
     ) -> Result<(String, String), DesktopError> {
         let (project, conversation) = self.create_bound_conversation(project_id)?;
         if let Some(session) = self.windows.get_mut(&window_id) {
-            session.begun_conversation = Some(conversation.clone());
+            let page = session.new_page(project_id);
+            session.new_pages[page].conversation = conversation.clone();
             // As the page showed it: the defaults may have changed since.
             let shown = session.store.conversation().composer();
             let permission = parse_lilia_permission_mode(&shown.permission_mode().get_untracked());

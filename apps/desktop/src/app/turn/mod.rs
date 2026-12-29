@@ -95,13 +95,12 @@ impl LiliaDesktopApp {
             ConversationMsg::PasteClipboardAttachments => self
                 .paste_clipboard_attachments_with_ctx(window_id, cx, context)
                 .map(|_| ()),
-            ConversationMsg::FilesDropped {
-                composer,
-                files,
-                folders,
-            } => self.take_dropped(window_id, cx, context, composer, files, folders),
+            ConversationMsg::FilesDropped { composer, dropped } => {
+                self.take_dropped(window_id, cx, context, composer, dropped)
+            }
             ConversationMsg::DraggedFoldersCounted { paths, folders } => {
                 if let Some(drag) = &mut self.composer.file_drag
+                    && drag.window == window_id
                     && drag.paths == paths
                 {
                     drag.folders = Some(folders);
@@ -111,8 +110,9 @@ impl LiliaDesktopApp {
             }
             ConversationMsg::FilesAdded {
                 conversation,
+                page,
                 added,
-            } => self.take_added_files(window_id, cx, context, &conversation, *added),
+            } => self.take_added_files(window_id, cx, context, &conversation, page, *added),
             ConversationMsg::CloseRefusedFiles => {
                 if let Some(store) = self.live_store(window_id, cx) {
                     let refused = store.conversation().composer().refused_files();

@@ -148,9 +148,9 @@ pub struct WindowSession {
     pub toast_viewport_size: (f32, f32),
     pub confirm_dialog: Entity<ConfirmDialog>,
     pending_confirm: Option<PendingConfirm>,
-    /// The conversation that the last page of a new one became. Files still being read for that
-    /// page belong to it.
-    begun_conversation: Option<String>,
+    /// The pages of new conversations of this window. Files still being read for one belong to the
+    /// conversation it became.
+    new_pages: Vec<NewPage>,
     pub command_palette: Entity<CommandPalette>,
     pub image_viewer: Entity<ImageViewer>,
     pub markdown_image_viewer: Entity<ImageViewer>,
@@ -170,6 +170,27 @@ pub struct WindowSession {
     pressed_at: Option<StableNodeId>,
     /// When a key other than these last went down.
     typed_at: Option<Instant>,
+}
+
+/// The page of a new conversation.
+struct NewPage {
+    project: String,
+    /// What it became. Empty until then.
+    conversation: String,
+}
+
+impl WindowSession {
+    /// The number of the page of a new conversation of `project`.
+    fn new_page(&mut self, project: &str) -> usize {
+        let is_shown = |page: &NewPage| page.project == project && page.conversation.is_empty();
+        self.new_pages.iter().position(is_shown).unwrap_or_else(|| {
+            self.new_pages.push(NewPage {
+                project: project.to_owned(),
+                conversation: String::new(),
+            });
+            self.new_pages.len() - 1
+        })
+    }
 }
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -353,8 +374,12 @@ pub(in crate::app) struct ComposerRuntimeState {
     pub(super) interrupted_banner_dismissed: bool,
 }
 
+/// How long what was dropped on a window may take to tell whether it is a folder.
+const DROP_WAIT: Duration = Duration::from_secs(5);
+
 /// The files the user holds over a window.
 pub(in crate::app) struct HeldFiles {
+    pub(super) window: WindowId,
     pub(super) paths: Vec<PathBuf>,
     /// How many of them are folders, once a look at the disk has told.
     pub(super) folders: Option<usize>,
@@ -1091,7 +1116,7 @@ impl LiliaDesktopApp {
                 toast_viewport_size,
                 confirm_dialog: handles.confirm_dialog,
                 pending_confirm: None,
-                begun_conversation: None,
+                new_pages: Vec::new(),
                 command_palette: handles.command_palette,
                 image_viewer: handles.image_viewer,
                 markdown_image_viewer: handles.markdown_image_viewer,
@@ -2461,13 +2486,15 @@ impl ApplicationState for LiliaDesktopApp {
                 });
                 match drag.kind {
                     FileDragKind::Hover => {
-                        self.hold_files(context, &drag.paths, over_chat_drop_zone);
+                        self.hold_files(id, context, &drag.paths, over_chat_drop_zone);
                         if self.show_file_drag(id, cx) {
                             return Ok(RuntimeProgramUpdate::redraw(id));
                         }
                     }
                     FileDragKind::Cancel => {
-                        self.composer.file_drag = None;
+                        // By now it may be over another window.
+                        let held = self.composer.file_drag.take();
+                        self.composer.file_drag = held.filter(|held| held.window != id);
                         if self.show_file_drag(id, cx) {
                             return Ok(RuntimeProgramUpdate::redraw(id));
                         }
@@ -2484,12 +2511,14 @@ impl ApplicationState for LiliaDesktopApp {
                             Ok(composer) => {
                                 let (context, paths) = (context.clone(), drag.paths.clone());
                                 std::thread::spawn(move || {
-                                    let (folders, files) =
-                                        paths.into_iter().partition(|path| path.is_dir());
+                                    let dropped = crate::composer::sort_dropped(
+                                        paths,
+                                        DROP_WAIT,
+                                        Path::is_dir,
+                                    );
                                     let dropped = crate::messages::ConversationMsg::FilesDropped {
                                         composer,
-                                        files,
-                                        folders,
+                                        dropped,
                                     };
                                     context.dispatch(dropped.into());
                                 });

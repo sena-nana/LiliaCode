@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use lilia_contracts::{ComposedPrompt, UiCommand};
 use lilia_harness::{
@@ -89,20 +90,76 @@ pub struct AddedFiles {
     pub note: Option<(&'static str, String)>,
 }
 
+impl RefusedFile {
+    pub fn new(path: &Path, reason: &str) -> Self {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+/// What the user let go over a window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dropped {
+    pub files: Vec<PathBuf>,
+    pub folders: Vec<PathBuf>,
+    /// On a drive that did not answer in time.
+    pub silent: Vec<PathBuf>,
+}
+
+/// Looks at paths side by side: one on a network drive that is gone may hang for good.
+pub fn sort_dropped(paths: Vec<PathBuf>, limit: Duration, is_dir: fn(&Path) -> bool) -> Dropped {
+    const LOOKERS: usize = 8;
+    let (tell, told) = mpsc::channel();
+    let left: Vec<_> = paths.iter().cloned().enumerate().collect();
+    let left = Arc::new(Mutex::new(left.into_iter()));
+    let look = move || {
+        loop {
+            let next = left.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((index, path)) = next else { break };
+            if tell.send((index, is_dir(&path))).is_err() {
+                break;
+            }
+        }
+    };
+    let started = (0..LOOKERS.min(paths.len()))
+        .filter(|_| {
+            let looker = std::thread::Builder::new().spawn(look.clone());
+            looker.is_ok()
+        })
+        .count();
+    if started == 0 {
+        look();
+    } else {
+        drop(look);
+    }
+    let end = Instant::now() + limit;
+    let mut folders = vec![None; paths.len()];
+    while let Ok((index, is_dir)) = told.recv_timeout(end.saturating_duration_since(Instant::now()))
+    {
+        folders[index] = Some(is_dir);
+    }
+    let mut dropped = Dropped::default();
+    for (path, is_folder) in paths.into_iter().zip(folders) {
+        let kind = match is_folder {
+            Some(true) => &mut dropped.folders,
+            Some(false) => &mut dropped.files,
+            None => &mut dropped.silent,
+        };
+        kind.push(path);
+    }
+    dropped
+}
+
 pub fn add_files(home: &Path, workspace: Option<&Path>, paths: &[PathBuf]) -> AddedFiles {
     let mut added = AddedFiles::default();
     for path in paths {
         match add_file(home, workspace, path) {
             Ok(AddedFile::Mention(path)) => added.mentions.push(path),
             Ok(AddedFile::Attachment(row)) => added.attachments.push(row),
-            Err(reason) => added.refused.push(RefusedFile {
-                name: path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                reason: reason.to_owned(),
-            }),
+            Err(reason) => added.refused.push(RefusedFile::new(path, reason)),
         }
     }
     let count = added.mentions.len() + added.attachments.len();

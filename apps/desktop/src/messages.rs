@@ -467,6 +467,8 @@ impl From<&lilia_harness::HarnessError> for TurnError {
 pub struct ComposerTarget {
     /// Empty for a conversation that does not exist yet.
     pub conversation: String,
+    /// Which page of a new conversation of the window, if it is one.
+    pub page: usize,
     pub workspace: Option<PathBuf>,
 }
 
@@ -694,8 +696,7 @@ pub enum ConversationMsg {
     /// Files and folders the user let go over a window; without a composer if not over that.
     FilesDropped {
         composer: Option<ComposerTarget>,
-        files: Vec<PathBuf>,
-        folders: Vec<PathBuf>,
+        dropped: crate::composer::Dropped,
     },
     /// How many of the files held over a window are folders.
     DraggedFoldersCounted {
@@ -704,6 +705,7 @@ pub enum ConversationMsg {
     },
     FilesAdded {
         conversation: String,
+        page: usize,
         added: Box<crate::composer::AddedFiles>,
     },
     CloseRefusedFiles,

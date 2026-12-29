@@ -1,9 +1,10 @@
 use super::*;
 
-use crate::app::{HeldFiles, NEW_CONVERSATION_DRAFT_KEY};
+use crate::app::{HeldFiles, NEW_CONVERSATION_DRAFT_KEY, WindowSession};
+use crate::composer::Dropped;
 use crate::messages::{AutomationMsg, ComposerTarget, MemoryMsg, PluginMsg, ProjectPageMsg};
 use crate::plugin_results::PanelKey;
-use crate::store::PluginsStoreStoreFields;
+use crate::store::{PluginsStoreStoreFields, RefusedFile};
 
 impl LiliaDesktopApp {
     /// How many of `paths` the composer took.
@@ -26,7 +27,7 @@ impl LiliaDesktopApp {
         let Some(target) = self.composer_target(window_id)? else {
             return Ok(0);
         };
-        self.attach_files_to(window_id, cx, context, target, paths)
+        self.attach_files_to(window_id, cx, context, target, paths, Vec::new())
     }
 
     /// The composer of what is open now, for files that take a while to read.
@@ -39,12 +40,15 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let conversation = store.shell().active_conversation_id().get_untracked();
-        if conversation.is_empty() {
-            session.begun_conversation = None;
-        }
+        let page = if conversation.is_empty() {
+            session.new_page(&store.shell().active_project_id().get_untracked())
+        } else {
+            0
+        };
         let workspace = self.active_workspace_root(store)?;
         Ok(Some(ComposerTarget {
             conversation,
+            page,
             workspace,
         }))
     }
@@ -56,6 +60,7 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         target: ComposerTarget,
         paths: Vec<PathBuf>,
+        silent: Vec<PathBuf>,
     ) -> Result<usize, DesktopError> {
         if self.guard_conversation_writable(window_id, cx, &target.conversation)? {
             return Ok(0);
@@ -63,7 +68,11 @@ impl LiliaDesktopApp {
         let count = paths.len();
         let added =
             self.add_to_composer(window_id, cx, context, target, move |home, workspace| {
-                add_files(home, workspace, &paths)
+                let mut added = add_files(home, workspace, &paths);
+                let silent = silent.iter();
+                let silent = silent.map(|path| RefusedFile::new(path, "所在位置没有响应"));
+                added.refused.extend(silent);
+                added
             })?;
         Ok(added.unwrap_or(count))
     }
@@ -74,14 +83,32 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         composer: Option<ComposerTarget>,
-        files: Vec<PathBuf>,
-        folders: Vec<PathBuf>,
+        dropped: Dropped,
     ) -> Result<(), DesktopError> {
-        if let Some(target) = composer.filter(|_| !files.is_empty()) {
+        let Dropped {
+            files,
+            folders,
+            silent,
+        } = dropped;
+        let is_for_composer = !files.is_empty() || !silent.is_empty();
+        if composer.is_none()
+            && !silent.is_empty()
+            && let Some(store) = self.live_store(window_id, cx)
+        {
+            let note = format!("{} 个文件或文件夹所在位置没有响应", silent.len());
+            self.show_toast(store, "warning", note);
+            self.sync_window_toast(window_id, cx)?;
+        }
+        if let Some(mut target) = composer.filter(|_| is_for_composer) {
+            // The page of the folder may show the same draft, where a mention would name a file of
+            // the other project.
+            if target.conversation.is_empty() && !folders.is_empty() {
+                target.workspace = None;
+            }
             let is_open = self.live_store(window_id, cx).is_some_and(|store| {
                 store.shell().active_conversation_id().get_untracked() == target.conversation
             });
-            match self.attach_files_to(window_id, cx, context, target, files) {
+            match self.attach_files_to(window_id, cx, context, target, files, silent) {
                 Ok(_) if is_open => self.focus_composer(window_id, cx),
                 Ok(_) => {}
                 Err(err) => self.record_error_status(window_id, cx, &err),
@@ -107,6 +134,7 @@ impl LiliaDesktopApp {
     ) -> Result<Option<usize>, DesktopError> {
         let ComposerTarget {
             conversation,
+            page,
             workspace,
         } = target;
         let home = self.harness_read().paths().home().to_path_buf();
@@ -116,6 +144,7 @@ impl LiliaDesktopApp {
                 dispatch_ctx.dispatch(
                     ConversationMsg::FilesAdded {
                         conversation,
+                        page,
                         added,
                     }
                     .into(),
@@ -125,7 +154,7 @@ impl LiliaDesktopApp {
         }
         let added = add(&home, workspace.as_deref());
         let count = added.mentions.len() + added.attachments.len();
-        self.take_added_files(window_id, cx, None, &conversation, added)?;
+        self.take_added_files(window_id, cx, None, &conversation, page, added)?;
         Ok(Some(count))
     }
 
@@ -135,25 +164,61 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         conversation: &str,
-        added: AddedFiles,
+        page: usize,
+        mut added: AddedFiles,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        let begun = session.begun_conversation.clone().unwrap_or_default();
-        let conversation = if conversation.is_empty() {
-            begun
-        } else {
-            conversation.to_owned()
+        let page = session
+            .new_pages
+            .get(page)
+            .filter(|_| conversation.is_empty());
+        let conversation = page.map_or(conversation, |page| &page.conversation);
+        let conversation = conversation.to_owned();
+        let is_open_in = |window: &WindowSession| {
+            window
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked()
+                == conversation
         };
+        let is_open = is_open_in(session);
+        // What that window shows would be saved over a draft changed behind its back.
+        if !is_open
+            && !conversation.is_empty()
+            && let Some((id, _)) = self.windows.iter().find(|(_, it)| is_open_in(it))
+        {
+            let added = Box::new(added);
+            self.tasks.dispatch(
+                *id,
+                ConversationMsg::FilesAdded {
+                    conversation,
+                    page: 0,
+                    added,
+                },
+            );
+            return Ok(());
+        }
+        // The page of another project shows the same draft, where a path would name another file.
+        let shown_project = store.shell().active_project_id().get_untracked();
+        if is_open
+            && conversation.is_empty()
+            && page.is_some_and(|page| page.project != shown_project)
+        {
+            let other_project = |path: String| RefusedFile::new(Path::new(&path), "项目已切换");
+            let mentions = std::mem::take(&mut added.mentions).into_iter();
+            added.refused.extend(mentions.map(other_project));
+            added.note = None;
+        }
         let AddedFiles {
             mentions,
             attachments: rows,
             refused,
             note,
         } = added;
-        let is_open = store.shell().active_conversation_id().get_untracked() == conversation;
         let composer = store.conversation().composer();
         let key = match conversation.as_str() {
             "" => NEW_CONVERSATION_DRAFT_KEY,
@@ -275,17 +340,19 @@ impl LiliaDesktopApp {
     /// here: a network drive that is gone answers late.
     pub(in crate::app) fn hold_files(
         &mut self,
+        window: WindowId,
         context: &RuntimeProgramContext<DesktopMessage>,
         paths: &[PathBuf],
         over_composer: bool,
     ) {
         let held = self.composer.file_drag.as_mut();
-        if let Some(held) = held.filter(|held| held.paths == paths) {
+        if let Some(held) = held.filter(|held| held.window == window && held.paths == paths) {
             held.over_composer = over_composer;
             return;
         }
         let paths = paths.to_vec();
         self.composer.file_drag = Some(HeldFiles {
+            window,
             paths: paths.clone(),
             folders: paths.is_empty().then_some(0),
             over_composer,
@@ -304,16 +371,19 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return false;
         };
-        let drag = self.composer.file_drag.as_ref().and_then(|held| {
-            let folders = held.folders?;
-            let files = match held.paths.len() {
-                _ if !held.over_composer => Some(0),
-                0 => None,
-                all => Some(all - folders),
-            };
-            let is_taken = files != Some(0) || folders > 0;
-            is_taken.then_some(FileDrag { files, folders })
-        });
+        let held = self.composer.file_drag.as_ref();
+        let drag = held
+            .filter(|held| held.window == window_id)
+            .and_then(|held| {
+                let folders = held.folders?;
+                let files = match held.paths.len() {
+                    _ if !held.over_composer => Some(0),
+                    0 => None,
+                    all => Some(all - folders),
+                };
+                let is_taken = files != Some(0) || folders > 0;
+                is_taken.then_some(FileDrag { files, folders })
+            });
         let shown = session.store.conversation().composer().file_drag();
         if shown.get_untracked() == drag {
             return false;
