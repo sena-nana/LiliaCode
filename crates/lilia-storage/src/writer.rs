@@ -102,6 +102,8 @@ impl HomeWriter {
             }
             Err(TryLockError::Error(source)) => return Err(io_error(source)),
         }
+        #[cfg(unix)]
+        crate::privacy::protect(paths);
         // Windows denies other processes any read of a locked file, so the holder lives beside it.
         let holder_path = paths.writer_holder();
         let holder = WriterHolder {

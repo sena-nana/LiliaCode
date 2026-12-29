@@ -17,6 +17,8 @@ mod memory;
 mod milestone_note;
 mod paths;
 mod plugin_record;
+#[cfg(unix)]
+mod privacy;
 mod product;
 mod product_schema;
 mod product_tx;

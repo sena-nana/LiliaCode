@@ -34,7 +34,7 @@ impl LiliaDataPaths {
         Self::resolve_with_env(env::var(LILIA_HOME_ENV).ok().as_deref(), dirs_next_home())
     }
 
-    fn resolve_with_env(env_override: Option<&str>, user_home: Option<PathBuf>) -> Self {
+    pub(crate) fn resolve_with_env(env_override: Option<&str>, user_home: Option<PathBuf>) -> Self {
         let home = env_override
             .map(str::trim)
             .filter(|value| !value.is_empty())

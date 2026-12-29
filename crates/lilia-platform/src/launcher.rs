@@ -294,7 +294,7 @@ where
     });
     // Renamed into place, so that no launch can read a half-written address.
     let tmp = guard.lock_path.with_extension("json.tmp");
-    fs::write(&tmp, record)
+    write_private_file(&tmp, record.as_bytes())
         .and_then(|()| fs::rename(&tmp, &guard.lock_path))
         .map_err(|error| {
             failed(
@@ -304,6 +304,23 @@ where
             )
         })?;
     Ok(guard)
+}
+
+/// The address comes with the token that lets a launch in.
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(contents)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1110,6 +1127,12 @@ mod tests {
             assert_eq!(fs::read_to_string(&lock_path).unwrap(), stale);
 
             let guard = publish_instance(&home, |_| {}).expect("replace the stale address");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&lock_path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0);
+            }
             assert!(LaunchForwarder::new(&home, &LaunchRequest::default()).try_forward());
             drop(guard);
             assert!(!lock_path.exists());

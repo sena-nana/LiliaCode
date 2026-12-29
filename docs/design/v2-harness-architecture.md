@@ -167,6 +167,7 @@ flowchart TD
 
 - **Android 远控**：保留并适配 `apps/android`（`Jetpack Compose` + `remote-core`），PC 为唯一权威。`lilia-contracts` 保留并扩展 `remote-control-command-contract.json`（新增 Mode/Profile、Subagent 状态与 Trajectory 摘要）；PC 端收敛为 `lilia-plugin-remote` 插件（现阶段复用 LAN HTTP Bridge，预留 `mutsuki-link` 传输切换接口）。
 - **`LILIA_HOME` 存储契约**：默认 `~/.lilia`，统一由 `lilia-storage::LiliaDataPaths` 解析，包含单一 `product.db`、`agent/`（durable session log & checkpoints）、`artifacts/`、`profiles/`、`plugins/`。严禁读取或写入 legacy `db/lilia.db`。
+- **目录权限（Unix）**：取得写入锁后，把数据目录和 `run/` 收紧为仅本人可访问。用户有意与用户组共享的目录（已对其他人关闭但保留组权限，或 `LILIA_HOME` 指向组可写或带 setgid 的目录）只去掉其他人的权限；用户主目录本身、带粘滞位的公共目录，以及 `LILIA_HOME` 指向的、还放有其他文件的目录不改动，只收紧其中的 `run/`。文件系统不支持或没有权限修改时照常启动。
 - **身份与凭据**：正式产品名 `LiliaCode`，二进制/CLI `liliacode`，凭据身份 `liliacode`，凭据通过平台 keyring / Mutsuki `CredentialBrokerService` 解析，禁止进入 Profile/Payload/Session Log。
 
 ---
