@@ -19,6 +19,7 @@ use crate::panels::{horizontal_scroll_strip, single_line_segmented, truncating_t
 use crate::store::{
     ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, ShellStoreStoreFields,
     SubagentsStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    permission_mode_label_zh,
 };
 use crate::target_ids;
 
@@ -444,10 +445,10 @@ pub(super) fn build_workspace_settings_dialog(
 
     let permission_modes: &[(&str, &str)] = &[
         ("", "跟随默认"),
-        ("ask", "默认询问"),
-        ("full", "自动编辑"),
-        ("read_only", "只读"),
-        ("bypass", "跳过确认"),
+        ("ask", permission_mode_label_zh("ask")),
+        ("full", permission_mode_label_zh("full")),
+        ("read_only", permission_mode_label_zh("read_only")),
+        ("bypass", permission_mode_label_zh("bypass")),
     ];
     let permission_segmented = widget(horizontal_scroll_strip("新对话默认权限模式")).children(
         single_line_segmented("新对话默认权限模式").with(move |seg| {

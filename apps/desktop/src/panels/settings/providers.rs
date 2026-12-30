@@ -24,7 +24,8 @@ use crate::store::{
     DetectedEnvProviderRowStoreFields, DraftProviderModelRowStoreFields,
     PermissionRuleRowStoreFields, ProviderProfileRowStoreFields, ProviderTestStatus,
     SettingsEditor, SettingsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    agent_label, mode_label_zh, parse_cost_limit_cents, parse_token_limit, provider_draft_snapshot,
+    agent_label, mode_label_zh, parse_cost_limit_cents, parse_token_limit,
+    permission_mode_label_zh, provider_draft_snapshot,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -1657,13 +1658,14 @@ pub(super) fn build_profile_editor_body(store: Store<WorkbenchStore>) -> AnyView
     let default_permission_select = bind_target(
         select()
             .label("默认权限模式")
-            .options(vec![
-                SelectOption::new("", "跟随基础模式默认"),
-                SelectOption::new("ask", "每次确认"),
-                SelectOption::new("auto_edit", "自动编辑"),
-                SelectOption::new("bypass", "自动放行"),
-                SelectOption::new("read_only", "仅只读"),
-            ])
+            .options(
+                std::iter::once(SelectOption::new("", "跟随基础模式默认"))
+                    .chain(
+                        ["ask", "auto_edit", "bypass", "read_only"]
+                            .map(|key| SelectOption::new(key, permission_mode_label_zh(key))),
+                    )
+                    .collect::<Vec<_>>(),
+            )
             .value(move || {
                 Some(Arc::from(
                     settings.draft_profile_default_permission_mode().get(),

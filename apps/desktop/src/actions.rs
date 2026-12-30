@@ -336,7 +336,7 @@ pub fn build_action_registry() -> ActionRegistry {
         .register(
             ActionDescriptor::labeled(
                 ACTION_CYCLE_EXECUTION,
-                "切换执行模式（询问 / 自动编辑 / 计划）",
+                "切换执行模式（默认询问 / 自动编辑 / 计划）",
             )
             .category("会话")
             .keywords(["permission", "ask", "plan", "权限", "计划", "执行"])

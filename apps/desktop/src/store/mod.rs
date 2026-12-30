@@ -300,13 +300,17 @@ pub fn parse_lilia_permission_mode(key: &str) -> LiliaPermissionMode {
     }
 }
 
-pub fn permission_mode_label_zh(key: &str) -> &'static str {
-    match key {
-        "full" | "auto_edit" => "自动编辑",
-        "bypass" => "跳过权限确认",
-        "read_only" => "只读",
-        _ => "默认询问",
+pub const fn permission_label(mode: LiliaPermissionMode) -> &'static str {
+    match mode {
+        LiliaPermissionMode::Ask => "默认询问",
+        LiliaPermissionMode::AutoEdit => "自动编辑",
+        LiliaPermissionMode::Bypass => "跳过权限确认",
+        LiliaPermissionMode::ReadOnly => "只读",
     }
+}
+
+pub fn permission_mode_label_zh(key: &str) -> &'static str {
+    permission_label(parse_lilia_permission_mode(key))
 }
 
 pub const fn normalize_right_panel(tab: WorkbenchTab) -> WorkbenchTab {

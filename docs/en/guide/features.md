@@ -5,7 +5,7 @@ Checked items are currently usable as user-facing features. Unchecked items stil
 ## Shared Agent Capabilities (Mutsuki / Lilia protocol)
 
 - [x] Native AgentKit execution: conversation turns go LiliaCore → Mutsuki Agent Wire / AgentKit. Claude Code / Codex product CLIs are not required.
-- [x] Permission modes: full access, ask-first, read-only, and free modes mapped to Mutsuki `permission_mode`.
+- [x] Permission modes: ask by default, edit automatically, skip confirmations, and read-only, mapped to Mutsuki `permission_mode`.
 - [x] Todo display: show the agent task list and progress.
 - [x] Long-running processes: the agent can start a dev server, keep working, and read its output; you can stop it at any time.
 - [x] Command isolation (Linux, macOS): limit agent commands to the workspace and control network access.

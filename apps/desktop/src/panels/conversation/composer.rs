@@ -843,8 +843,8 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
 
                     menu.add(divider());
                     menu.add(menu_section_label("权限"));
-                    for (key, label, icon) in PERMISSION_OPTIONS {
-                        menu.add(permission_item(store, key, label, icon));
+                    for (key, icon) in PERMISSION_OPTIONS {
+                        menu.add(permission_item(store, key, icon));
                     }
                 }),
                 target_ids::COMPOSER_MODE_MENU,
@@ -857,12 +857,12 @@ const PLAN: &str = "plan";
 
 /// Every way to work, from asking to never asking. The plan mode is stored apart from the others and
 /// goes before them while it is on.
-const PERMISSION_OPTIONS: [(&str, &str, Icon); 5] = [
-    ("ask", "默认询问", tabler::SHIELD_CHECK),
-    ("full", "自动编辑", tabler::SHIELD_BOLT),
-    (PLAN, "计划模式", tabler::LIST_NUMBERS),
-    ("read_only", "只读", tabler::EYE),
-    ("bypass", "跳过权限确认", tabler::BOLT),
+const PERMISSION_OPTIONS: [(&str, Icon); 5] = [
+    ("ask", tabler::SHIELD_CHECK),
+    ("full", tabler::SHIELD_BOLT),
+    (PLAN, tabler::LIST_NUMBERS),
+    ("read_only", tabler::EYE),
+    ("bypass", tabler::BOLT),
 ];
 
 fn effective_permission(store: Store<WorkbenchStore>) -> String {
@@ -875,18 +875,17 @@ fn effective_permission(store: Store<WorkbenchStore>) -> String {
 }
 
 fn effective_permission_label(store: Store<WorkbenchStore>) -> &'static str {
-    match effective_permission(store).as_str() {
+    permission_option_label(&effective_permission(store))
+}
+
+fn permission_option_label(key: &str) -> &'static str {
+    match key {
         PLAN => "计划模式",
         key => permission_mode_label_zh(key),
     }
 }
 
-fn permission_item(
-    store: Store<WorkbenchStore>,
-    key: &'static str,
-    label: &'static str,
-    icon: Icon,
-) -> impl IntoView {
+fn permission_item(store: Store<WorkbenchStore>, key: &'static str, icon: Icon) -> impl IntoView {
     let target = if key == PLAN {
         String::from(target_ids::COMPOSER_PLAN_TOGGLE)
     } else {
@@ -894,7 +893,7 @@ fn permission_item(
     };
     bind_target(
         widget(
-            ActionMenuItem::new(label)
+            ActionMenuItem::new(permission_option_label(key))
                 .leading(icon)
                 .danger(key == "bypass"),
         )

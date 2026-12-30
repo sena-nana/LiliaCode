@@ -20,7 +20,7 @@ use super::schedule::{Rhythm, Schedule, StoredSchedule, schedule_text};
 use super::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, ProjectPageStoreStoreFields,
     ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, current_unix_ms,
-    parse_cost_limit_cents,
+    parse_cost_limit_cents, permission_label,
 };
 
 /// The automations of all projects.
@@ -623,15 +623,6 @@ pub const PERMISSIONS: [LiliaPermissionMode; 4] = [
     LiliaPermissionMode::Bypass,
     LiliaPermissionMode::ReadOnly,
 ];
-
-pub const fn permission_label(mode: LiliaPermissionMode) -> &'static str {
-    match mode {
-        LiliaPermissionMode::Ask => "每次确认",
-        LiliaPermissionMode::AutoEdit => "自动编辑",
-        LiliaPermissionMode::Bypass => "自动放行",
-        LiliaPermissionMode::ReadOnly => "仅只读",
-    }
-}
 
 /// What to say of `error`, which is that of a run that failed.
 pub fn run_error_text(error: &str) -> &str {

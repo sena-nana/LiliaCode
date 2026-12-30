@@ -5,7 +5,7 @@
 ## 共通 Agent 能力（Mutsuki / Lilia 协议）
 
 - [x] Native AgentKit 执行：对话 turn 经 LiliaCore → Mutsuki Agent Wire / AgentKit，不再直连 Claude Code / Codex 官方产品。
-- [x] 权限模式：按执行风险选择完全访问、询问、只读等执行范围（对齐 Mutsuki `permission_mode`）。
+- [x] 权限模式：按执行风险选择默认询问、自动编辑、跳过权限确认、只读（对齐 Mutsuki `permission_mode`）。
 - [x] Todo 展示：展示 Agent 当前任务清单和执行进度。
 - [x] 长驻进程：代理可以启动开发服务器等进程，继续工作时读取输出，用户可随时停止。
 - [x] 命令隔离（Linux、macOS）：可限制代理命令只能修改工作区，并控制能否访问网络。
