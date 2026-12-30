@@ -10386,7 +10386,6 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
     use crate::messages::{CodingMsg, DesktopMessage};
     use crate::store::{
         git_detailed_status_entries_from_snapshot_with_truncated, git_detailed_status_summary_text,
-        parse_unified_diff_to_rows,
     };
 
     let detailed = lilia_harness::GitDetailedStatusSnapshot {
@@ -10410,14 +10409,6 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
     let summary = git_detailed_status_summary_text(&detailed);
     assert!(summary.contains("↑2 ↓1"));
     assert!(summary.contains("1 冲突"));
-
-    let (parsed_diff, diff_truncated) = parse_unified_diff_to_rows(
-        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n",
-    );
-    assert!(!diff_truncated);
-    assert_eq!(parsed_diff.len(), 1);
-    assert_eq!(parsed_diff[0].path, "src/lib.rs");
-    assert_eq!(parsed_diff[0].hunks[0].lines.len(), 2);
 
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp workspace");
@@ -10468,6 +10459,42 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "lib.rs");
         assert_eq!(conflicts[0].status, "UU");
+    }
+
+    let diff = [
+        "diff --git a/docs/read me.md b/docs/read me.md",
+        "--- a/docs/read me.md\t",
+        "+++ b/docs/read me.md\t",
+        "@@ -1 +1 @@",
+        "-old",
+        "+new",
+        "",
+    ];
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SubagentWorktreeDiffLoaded {
+            subagent_id: String::from("child"),
+            result: Ok(lilia_harness::SubagentWorktreeDiff {
+                subagent_id: String::from("child"),
+                worktree_path: String::from("worktree"),
+                staged: Vec::new(),
+                unstaged: vec![String::from("docs/read me.md")],
+                untracked: Vec::new(),
+                diff: diff.join("\n"),
+                truncated: false,
+            }),
+        }),
+    )
+    .expect("show the changes of a subagent");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let subagents = session.store.tools().subagents();
+        let files = subagents.subagent_worktree_diff_files().get_untracked();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "docs/read me.md");
+        assert_eq!(files[0].hunks[0].lines.len(), 2);
     }
 
     // Resolve using Ours and commit via --amend? First finish merge commit, then test --amend + stash.

@@ -1326,9 +1326,8 @@ impl LiliaDesktopApp {
                     }
                     let staged =
                         harness.workspace_git_diff_staged_with_limit(pid, EXPANDED_DIFF_LIMIT)?;
-                    let (files, truncated) = diff_file_rows_from_result_with_truncated(&unstaged);
-                    let (staged_files, staged_truncated) =
-                        diff_file_rows_from_result_with_truncated(&staged);
+                    let (files, truncated) = diff_file_rows(&unstaged.files);
+                    let (staged_files, staged_truncated) = diff_file_rows(&staged.files);
                     Ok(TaskOutcome::done(CodingMsg::FullDiffLoaded {
                         project_id,
                         files,
@@ -1605,7 +1604,7 @@ impl LiliaDesktopApp {
             "git.stash_preview",
             move |harness, pid, _| match harness.workspace_git_stash_show(pid, index, 256 * 1024) {
                 Ok(diff) => {
-                    let (files, capped) = diff_file_rows_from_result_with_truncated(&diff);
+                    let (files, capped) = diff_file_rows(&diff.files);
                     TaskOutcome::done(CodingMsg::GitStashPreviewLoaded {
                         project_id: pid.key(),
                         stash_ref,
@@ -2274,12 +2273,12 @@ pub(in crate::app) fn compute_git_refresh_payload(
     };
     let (entries, entries_capped) =
         git_detailed_status_entries_from_snapshot_with_truncated(&snapshot);
-    let (files, unstaged_capped) = diff_file_rows_from_result_with_truncated(&diff);
+    let (files, unstaged_capped) = diff_file_rows(&diff.files);
     check_running(cancel)?;
     let (staged_files, staged_truncated) = harness
         .workspace_git_diff_staged(project_id)
         .map(|d| {
-            let (rows, capped) = diff_file_rows_from_result_with_truncated(&d);
+            let (rows, capped) = diff_file_rows(&d.files);
             (rows, d.truncated || capped)
         })
         .unwrap_or_default();

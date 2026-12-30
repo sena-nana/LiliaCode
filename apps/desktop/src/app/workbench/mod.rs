@@ -64,7 +64,7 @@ use crate::store::{
     TrajectoryRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
     active_modal_untracked, approval_rows_from_view, browser_host_request_rows_from_requests,
     browser_tab_rows_from_states, context_provider_rows_from_introspection, default_dock_hidden,
-    default_dock_root, detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
+    default_dock_root, detected_env_rows_from_harness, diff_file_rows, dock_id_for_tab,
     git_status_entries_from_snapshot, git_status_summary_text, has_blocking_interaction_untracked,
     is_dock_pane_front_untracked, is_dock_pane_open_untracked, lilia_permission_mode_key,
     normalize_right_panel, parse_lilia_permission_mode, provider_rows_from_profiles,
@@ -1564,9 +1564,9 @@ impl LiliaDesktopApp {
                     initial.tools.git.git_status_summary = git_status_summary_text(&snapshot);
                     initial.tools.git.git_diff_truncated = diff.truncated;
                     initial.tools.git.git_entries = git_status_entries_from_snapshot(&snapshot);
-                    initial.tools.git.diff_files = diff_file_rows_from_result(&diff);
+                    initial.tools.git.diff_files = diff_file_rows(&diff.files).0;
                     if let Ok(staged) = guard.workspace_git_diff_staged(&workspace) {
-                        initial.tools.git.staged_diff_files = diff_file_rows_from_result(&staged);
+                        initial.tools.git.staged_diff_files = diff_file_rows(&staged.files).0;
                     }
                 }
             }

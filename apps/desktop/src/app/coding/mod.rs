@@ -15,6 +15,7 @@ use lilia_harness::{
     CodingError, ConversationId, ConversationRunState, GitConflictSide, GitDiffResult,
     HarnessError, LiliaHarnessRuntime, LspLocation, Project, ShownHunk, WindowWorkspace,
     WorkspaceRef, WorkspaceSandbox, WorkspaceSearchOptions, file_uri_to_path, is_private_file,
+    parse_unified_diff,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -31,9 +32,9 @@ use crate::store::{
     LspDiagnosticRow, LspLocationRow, OpenFileTab, ShellStoreStoreFields, StashedProjectTabs,
     SubagentRow, SubagentsStoreStoreFields, ToolsStoreStoreFields, WORKSPACE_SEARCH_MAX_FILE_BYTES,
     WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
-    WorkspaceSearchHitRow, diff_file_rows_from_result_with_truncated,
+    WorkspaceSearchHitRow, diff_file_rows,
     git_detailed_status_entries_from_snapshot_with_truncated, git_detailed_status_summary_text,
-    parse_unified_diff_to_rows, trajectory_rows_from_view,
+    trajectory_rows_from_view,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -1099,7 +1100,7 @@ impl LiliaDesktopApp {
                 let store = session.store;
                 match result {
                     Ok(diff) => {
-                        let (diff_rows, capped) = parse_unified_diff_to_rows(&diff.diff);
+                        let (diff_rows, capped) = diff_file_rows(&parse_unified_diff(&diff.diff));
                         let summary_header = format!(
                             "工作树路径：{} · 暂存 {} · 未暂存 {} · 未跟踪 {}",
                             diff.worktree_path,

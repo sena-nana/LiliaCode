@@ -150,6 +150,7 @@ pub use lilia_plugin_coding::{
     LspPosition, LspRange, LspServerConfig, MergePreflight, PullRequest, PullRequestOutcome,
     PullRequestSupport, ShownHunk, SymbolEntry, SymbolKind, WorktreeInfo, WorktreeUnfinished,
     extract_file_outline, file_uri_to_path, git_head_commit, git_moved_on_since, git_show_commit,
+    parse_unified_diff,
 };
 pub use lilia_plugin_creator::{
     ActiveInterface, CreatorPluginRuntime, LoadedPluginSnapshot, PluginContents,
@@ -209,11 +210,11 @@ pub use lilia_plugin_workspace::{
 };
 pub use lilia_product::show_hidden_characters;
 pub use lilia_storage::{
-    LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
-};
-pub use lilia_storage::{
     InterfaceChoice, PluginConsent, PluginStart, ProjectCommand, ProjectCommandDetail,
     ProjectCommandForm, ProjectCommandKind, visible,
+};
+pub use lilia_storage::{
+    LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
 };
 pub use mcp_directories::WindowWorkspace;
 pub use memory_service::{

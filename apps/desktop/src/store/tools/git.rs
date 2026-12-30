@@ -1,4 +1,4 @@
-use lilia_harness::{DiffLine, GitDetailedStatusSnapshot, GitDiffResult, GitStatusSnapshot};
+use lilia_harness::{DiffFile, DiffLine, GitDetailedStatusSnapshot, GitStatusSnapshot};
 use nana_ui::runtime::view::Store;
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -175,14 +175,9 @@ pub fn git_detailed_status_summary_text(snapshot: &GitDetailedStatusSnapshot) ->
     )
 }
 
-pub fn diff_file_rows_from_result(diff: &GitDiffResult) -> Vec<DiffFileRow> {
-    diff_file_rows_from_result_with_truncated(diff).0
-}
-
-pub fn diff_file_rows_from_result_with_truncated(diff: &GitDiffResult) -> (Vec<DiffFileRow>, bool) {
-    let mut truncated = diff.files.len() > MAX_DIFF_FILES;
-    let rows = diff
-        .files
+pub fn diff_file_rows(files: &[DiffFile]) -> (Vec<DiffFileRow>, bool) {
+    let mut truncated = files.len() > MAX_DIFF_FILES;
+    let rows = files
         .iter()
         .take(MAX_DIFF_FILES)
         .map(|file| {
@@ -232,125 +227,6 @@ pub fn diff_file_rows_from_result_with_truncated(diff: &GitDiffResult) -> (Vec<D
         })
         .collect();
     (rows, truncated)
-}
-
-pub fn parse_unified_diff_to_rows(raw: &str) -> (Vec<DiffFileRow>, bool) {
-    let mut files: Vec<DiffFileRow> = Vec::new();
-    let mut cur_path = String::new();
-    let mut cur_binary = false;
-    let mut cur_hunks: Vec<DiffHunkRow> = Vec::new();
-    let mut cur_hunk_header = String::new();
-    let mut cur_lines: Vec<DiffLineRow> = Vec::new();
-    let mut truncated = false;
-    let mut total_lines = 0usize;
-
-    let flush_hunk = |path: &str,
-                      hunks: &mut Vec<DiffHunkRow>,
-                      header: &mut String,
-                      lines: &mut Vec<DiffLineRow>| {
-        if !header.is_empty() || !lines.is_empty() {
-            let idx = hunks.len();
-            hunks.push(DiffHunkRow {
-                id: format!("{path}:{idx}"),
-                header: std::mem::take(header),
-                lines: std::mem::take(lines),
-            });
-        }
-    };
-
-    let flush_file = |files: &mut Vec<DiffFileRow>,
-                      path: &mut String,
-                      binary: &mut bool,
-                      hunks: &mut Vec<DiffHunkRow>,
-                      header: &mut String,
-                      lines: &mut Vec<DiffLineRow>| {
-        flush_hunk(path, hunks, header, lines);
-        if !path.is_empty() {
-            let p = std::mem::take(path);
-            let h = std::mem::take(hunks);
-            let b = *binary;
-            *binary = false;
-            files.push(DiffFileRow {
-                path: p,
-                is_binary: b,
-                hunk_count: h.len(),
-                hunks: h,
-            });
-        }
-    };
-
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_file(
-                &mut files,
-                &mut cur_path,
-                &mut cur_binary,
-                &mut cur_hunks,
-                &mut cur_hunk_header,
-                &mut cur_lines,
-            );
-            if files.len() >= MAX_DIFF_FILES {
-                truncated = true;
-                break;
-            }
-            cur_path = rest
-                .split_whitespace()
-                .last()
-                .map(|s| s.strip_prefix("b/").unwrap_or(s))
-                .unwrap_or("unknown")
-                .to_owned();
-            total_lines = 0;
-        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
-            cur_binary = true;
-        } else if let Some(p) = line.strip_prefix("+++ b/") {
-            if cur_path.is_empty() {
-                cur_path = p.to_owned();
-            }
-        } else if line.starts_with("@@") {
-            flush_hunk(
-                &cur_path,
-                &mut cur_hunks,
-                &mut cur_hunk_header,
-                &mut cur_lines,
-            );
-            cur_hunk_header = line.to_owned();
-        } else if !cur_hunk_header.is_empty() {
-            if total_lines >= MAX_DIFF_LINES_PER_FILE {
-                truncated = true;
-                continue;
-            }
-            let hunk_idx = cur_hunks.len();
-            let line_idx = cur_lines.len();
-            let (kind, prefix, text) = if let Some(t) = line.strip_prefix('+') {
-                ("added", "+", t)
-            } else if let Some(t) = line.strip_prefix('-') {
-                ("removed", "-", t)
-            } else {
-                let t = line.strip_prefix(' ').unwrap_or(line);
-                ("context", " ", t)
-            };
-            cur_lines.push(DiffLineRow {
-                id: format!("{cur_path}:{hunk_idx}:{line_idx}"),
-                kind: kind.to_owned(),
-                prefix: prefix.to_owned(),
-                text: text.to_owned(),
-            });
-            total_lines += 1;
-        }
-    }
-
-    if files.len() < MAX_DIFF_FILES {
-        flush_file(
-            &mut files,
-            &mut cur_path,
-            &mut cur_binary,
-            &mut cur_hunks,
-            &mut cur_hunk_header,
-            &mut cur_lines,
-        );
-    }
-
-    (files, truncated)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -458,7 +334,7 @@ impl GitStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lilia_harness::{DiffFile, DiffHunk};
+    use lilia_harness::{DiffHunk, GitDiffResult};
 
     #[test]
     fn git_status_and_diff_truncation_flags_are_reported_honestly() {
@@ -500,7 +376,7 @@ mod tests {
                 }],
             }],
         };
-        let (diff_rows, diff_truncated) = diff_file_rows_from_result_with_truncated(&diff);
+        let (diff_rows, diff_truncated) = diff_file_rows(&diff.files);
         assert_eq!(diff_rows.len(), 1);
         assert_eq!(diff_rows[0].hunks[0].lines.len(), MAX_DIFF_LINES_PER_FILE);
         assert!(diff_truncated);
