@@ -343,11 +343,14 @@ impl Running {
         }
     }
 
+    /// The last turn begins once `time` is over, so what takes no longer than that has ended, even if
+    /// the machine stood still meanwhile.
     pub(super) fn turn_for(&mut self, time: Duration) {
         let end = Instant::now() + time;
         while Instant::now() < end {
             self.turn();
         }
+        self.turn();
     }
 
     pub(super) fn select(&mut self, id: &str) {
