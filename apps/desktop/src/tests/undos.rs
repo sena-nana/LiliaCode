@@ -9,6 +9,7 @@ use nana_ui_platform::{InputModifiers, InputPayload, PointerId, WheelInput, Whee
 use serde_json::json;
 
 use super::desk::{Desk, open_app, repository, snapshot};
+use super::editor::type_into_store;
 use super::found_messages::Running;
 use super::replace_answers::{Conversation, run, write};
 use super::support::{Reply, ScriptedAdapter, text, tool_call};
@@ -645,8 +646,8 @@ fn what_the_user_saves_or_deletes_while_a_command_runs_is_kept_and_named() {
             files.selected_file_path().get_untracked() == path
                 && !files.selected_file_content().get_untracked().is_empty()
         });
-        let typed = CodingMsg::ReplaceSelectedFileContent("mine\n".into());
-        running.send(MAIN, typed);
+        type_into_store(running.store(MAIN), "mine\n");
+        running.send(MAIN, CodingMsg::MarkWorkspaceFileDirty);
         running.send(MAIN, CodingMsg::SaveWorkspaceFile);
         let place = conversation.root.join(path);
         running.turn_until("it is saved", |_| {

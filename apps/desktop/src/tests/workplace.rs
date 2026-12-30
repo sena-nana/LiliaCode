@@ -12,6 +12,7 @@ use nana_ui_platform::WindowId;
 use serde_json::{Value, json};
 
 use super::desk::{Desk, git, repository, snapshot};
+use super::editor::{type_into_store, type_text};
 use super::support::{ScriptedAdapter, text, tool_call};
 use crate::messages::{
     CodingMsg, ConversationMsg, DesktopMessage, MergeDone, ParallelChoice, PendingConfirmAction,
@@ -204,7 +205,7 @@ fn a_conversation_works_in_its_worktree_until_it_is_merged_from_the_dialog() {
     // Editing a file by hand stays in the worktree too.
     desk.send(ShellMsg::SelectTab(WorkbenchTab::Files));
     desk.send(CodingMsg::SelectWorkspaceFile("src/b.rs".into()));
-    desk.send(CodingMsg::ReplaceSelectedFileContent("edited\n".into()));
+    type_text(&mut desk, "edited\n");
     desk.send(CodingMsg::SaveWorkspaceFile);
     assert_eq!(
         std::fs::read_to_string(worktree.join("src/b.rs")).unwrap(),
@@ -848,9 +849,12 @@ fn a_worktree_does_not_go_with_unsaved_files_of_another_window_unless_told() {
                 .unwrap();
             for message in [
                 CodingMsg::SelectWorkspaceFile(path.into()),
-                CodingMsg::ReplaceSelectedFileContent("unsaved\n".into()),
                 CodingMsg::MarkWorkspaceFileDirty,
             ] {
+                if matches!(message, CodingMsg::MarkWorkspaceFileDirty) {
+                    let store = desk.app.window_session(other).unwrap().store;
+                    type_into_store(store, "unsaved\n");
+                }
                 desk.app
                     .process_desktop_message(other, cx, None, message.into())
                     .unwrap();
@@ -897,8 +901,7 @@ fn files_edited_while_the_worktree_is_removed_are_named_afterwards() {
     let edit = |desk: &mut Desk| {
         for path in ["src/a.rs", "src/b.rs"] {
             desk.send(CodingMsg::SelectWorkspaceFile(path.into()));
-            desk.send(CodingMsg::ReplaceSelectedFileContent("unsaved\n".into()));
-            desk.send(CodingMsg::MarkWorkspaceFileDirty);
+            type_text(desk, "unsaved\n");
         }
     };
     let gone = || RemovedWorktree {
@@ -970,8 +973,8 @@ impl Beside {
 
     fn edit(&mut self, desk: &mut Desk, path: &str) {
         self.send(desk, CodingMsg::SelectWorkspaceFile(path.into()));
-        let content = String::from("unsaved\n");
-        self.send(desk, CodingMsg::ReplaceSelectedFileContent(content));
+        let store = desk.app.window_session(Self::WINDOW).unwrap().store;
+        type_into_store(store, "unsaved\n");
         self.send(desk, CodingMsg::MarkWorkspaceFileDirty);
     }
 
@@ -1232,8 +1235,7 @@ fn a_choice_to_keep_the_worktree_survives_a_change_of_unsaved_files() {
 
     desk.send(ShellMsg::SelectTab(WorkbenchTab::Files));
     desk.send(CodingMsg::SelectWorkspaceFile("src/b.rs".into()));
-    desk.send(CodingMsg::ReplaceSelectedFileContent("edited\n".into()));
-    desk.send(CodingMsg::MarkWorkspaceFileDirty);
+    type_text(&mut desk, "edited\n");
     reload(&mut desk);
     assert_eq!(merge.unsaved_files().get_untracked(), ["src/b.rs"]);
     assert!(!merge.remove_worktree().get_untracked());

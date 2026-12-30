@@ -4849,7 +4849,8 @@ fn a_failed_message_comes_back_without_the_editor_files_taken_off_it() {
             .get_untracked()
             .is_empty()
     });
-    host.update(CodingMsg::ReplaceSelectedFileContent(String::from("two\n")).into());
+    super::editor::type_into_store(store, "two\n");
+    host.update(CodingMsg::MarkWorkspaceFileDirty.into());
     wait(&mut host, &|| {
         !composer_editor_files_untracked(store).is_empty()
     });

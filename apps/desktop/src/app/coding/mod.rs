@@ -18,8 +18,8 @@ use lilia_harness::{
     parse_unified_diff,
 };
 use nana_ui::RuntimeProgramContext;
-use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui::runtime::{AppContext, Entity, TextArea, TextSelection};
 use nana_ui_platform::WindowId;
 
 use crate::messages::{
@@ -122,16 +122,19 @@ impl LiliaDesktopApp {
             }
             CodingMsg::RefreshDiff => self.refresh_diff_with_ctx(window_id, cx, context),
             CodingMsg::MarkWorkspaceFileDirty => self.mark_workspace_file_dirty(window_id, cx),
-            CodingMsg::ReplaceSelectedFileContent(content) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .tools()
-                        .files()
-                        .selected_file_content()
-                        .set(content);
+            CodingMsg::EditSelectedFile { content, selected } => {
+                let editor = self.windows.get(&window_id).and_then(|session| {
+                    let target = crate::target_ids::FILES_EDITOR;
+                    session.targets.mounted_node_id(cx.world(), target)
+                });
+                if let Some(editor) = editor.map(Entity::<TextArea>::from_stable_id) {
+                    let selection = match selected {
+                        Some(selected) => TextSelection::new(selected.start, selected.end),
+                        None => cx.read(editor, |editor| editor.state.selection)?,
+                    };
+                    cx.edit_text_area_value(editor, content, selection)?;
                 }
-                self.mark_workspace_file_dirty(window_id, cx)
+                Ok(())
             }
             CodingMsg::SaveWorkspaceFile => self.save_workspace_file(window_id, cx, context),
             CodingMsg::ToggleNewFileForm => self.toggle_new_file_form(window_id, cx),

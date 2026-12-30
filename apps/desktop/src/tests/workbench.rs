@@ -5644,6 +5644,7 @@ fn stage_a_settings_page_and_appearance_section_persistence() {
 
 #[test]
 fn stage_a_files_find_replace_bar_search_and_replace() {
+    use crate::messages::DesktopMessage;
     use nana_ui::runtime::{Entity, FindReplaceBar, FindReplaceEvent, TextArea};
 
     let home = tempfile::tempdir().expect("temp home");
@@ -5785,11 +5786,12 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
             cx.emit(FindReplaceEvent::ReplaceAll);
         })
         .expect("emit replace all");
-    for boxed in document.context_mut().take_program_messages() {
-        if let Ok(msg) = boxed.downcast::<crate::view::DesktopMessage>() {
-            let _ = app
-                .process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, *msg)
-                .expect("process mark dirty");
+    // The editor tells of its change in a second round.
+    for _ in 0..2 {
+        for message in document.context_mut().take_program_messages() {
+            let message = message.downcast::<DesktopMessage>().expect("message");
+            app.process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, *message)
+                .expect("handle");
         }
     }
     document.context_mut().flush_reactive().expect("flush");
@@ -5810,6 +5812,16 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
             .files()
             .selected_file_dirty()
             .get_untracked()
+    );
+
+    let content = session.store.tools().files().selected_file_content();
+    let cx = document.context_mut();
+    cx.focus_node(doc_id, editor_id).expect("focus the editor");
+    assert!(cx.undo_focused_text(doc_id).expect("undo"));
+    cx.flush_reactive().expect("flush");
+    assert_eq!(
+        content.get_untracked(),
+        "fn alpha() {}\nfn beta() {}\nfn alpha_two() {}\n"
     );
 }
 
@@ -9964,25 +9976,31 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
     .expect("open files panel");
     app.select_workspace_file(WindowId::PRIMARY, document.context_mut(), "a.rs")
         .expect("open a.rs");
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    super::editor::type_into_store(store, "pub fn a() -> i32 { 11 }\n");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
-            "pub fn a() -> i32 { 11 }\n",
-        ))),
+        DesktopMessage::from(CodingMsg::MarkWorkspaceFileDirty),
     )
     .expect("edit a.rs");
 
     app.select_workspace_file(WindowId::PRIMARY, document.context_mut(), "b.rs")
         .expect("open b.rs");
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    super::editor::type_into_store(store, "pub fn b() -> i32 { 22 }\n");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
-            "pub fn b() -> i32 { 22 }\n",
-        ))),
+        DesktopMessage::from(CodingMsg::MarkWorkspaceFileDirty),
     )
     .expect("edit b.rs");
 
@@ -10196,13 +10214,16 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
         .expect("select src/c.rs");
 
     // Edit in buffer, then simulate external agent edit on disk before saving.
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    super::editor::type_into_store(store, "fn user_edit() {}\n");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
-            "fn user_edit() {}\n",
-        ))),
+        DesktopMessage::from(CodingMsg::MarkWorkspaceFileDirty),
     )
     .expect("edit c.rs");
     std::fs::write(
@@ -10255,13 +10276,16 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     }
 
     // Trigger second conflict and resolve by overwriting disk.
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    super::editor::type_into_store(store, "fn keep_mine() {}\n");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(CodingMsg::ReplaceSelectedFileContent(String::from(
-            "fn keep_mine() {}\n",
-        ))),
+        DesktopMessage::from(CodingMsg::MarkWorkspaceFileDirty),
     )
     .expect("edit c.rs again");
     std::fs::write(

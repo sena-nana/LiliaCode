@@ -16,6 +16,7 @@ use crate::store::{
     ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
     WorkbenchTab,
 };
+use crate::tests::editor::type_into_store;
 
 const SECOND: WindowId = WindowId(2);
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -862,7 +863,7 @@ fn closing_names_unsaved_files_of_projects_that_are_not_shown() {
     host.send(main, CodingMsg::SelectWorkspaceFile("a.txt".into()));
     host.settle();
     let edited = String::from("edited\n");
-    host.send(main, CodingMsg::ReplaceSelectedFileContent(edited.clone()));
+    type_into_store(host.store(main), &edited);
     host.send(main, CodingMsg::MarkWorkspaceFileDirty);
     host.send(main, ShellMsg::SelectProject(other));
     host.settle();
@@ -888,10 +889,7 @@ fn closing_names_unsaved_files_of_projects_that_are_not_shown() {
 fn edit(host: &mut Host, window: WindowId, content: &str) {
     host.send(window, CodingMsg::SelectWorkspaceFile("a.txt".into()));
     host.settle();
-    host.send(
-        window,
-        CodingMsg::ReplaceSelectedFileContent(content.into()),
-    );
+    type_into_store(host.store(window), content);
     host.send(window, CodingMsg::MarkWorkspaceFileDirty);
 }
 

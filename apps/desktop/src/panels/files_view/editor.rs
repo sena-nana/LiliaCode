@@ -651,31 +651,18 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                         next.push_str(&content[..m.start]);
                                         next.push_str(&replacement);
                                         next.push_str(&content[m.end..]);
-                                        let next_count = find_matches(
+                                        let left = find_matches(
                                             &next,
                                             &query,
                                             TextSearchOptions::default(),
-                                        )
-                                        .len();
-                                        let next_idx = if next_count == 0 {
-                                            0
-                                        } else {
-                                            cur.min(next_count - 1)
-                                        };
-                                        Some((next, next_idx, next_count > 0))
+                                        );
+                                        let index = cur.min(left.len().saturating_sub(1));
+                                        Some((next, index, left.get(index).cloned()))
                                     });
-                                if let Some((next_content, next_idx, has_more)) = replaced {
-                                    find_match_index.set(next_idx);
-                                    if has_more {
-                                        let seq = jump_seq.get_untracked().wrapping_add(1);
-                                        jump_seq.set(seq);
-                                        editor_jump.set(Some(EditorJumpTarget::MatchIndex {
-                                            index: next_idx,
-                                            seq,
-                                        }));
-                                    }
+                                if let Some((content, index, selected)) = replaced {
+                                    find_match_index.set(index);
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::ReplaceSelectedFileContent(next_content),
+                                        CodingMsg::EditSelectedFile { content, selected },
                                     ));
                                 }
                             }
@@ -698,10 +685,13 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                                         );
                                         (count > 0).then_some(next)
                                     });
-                                if let Some(next_content) = replaced {
+                                if let Some(content) = replaced {
                                     find_match_index.set(0);
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::ReplaceSelectedFileContent(next_content),
+                                        CodingMsg::EditSelectedFile {
+                                            content,
+                                            selected: None,
+                                        },
                                     ));
                                 }
                             }

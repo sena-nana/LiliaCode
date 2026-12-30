@@ -2,7 +2,7 @@ mod added_files;
 mod approvals;
 mod code_hints;
 mod desk;
-mod editor;
+pub(crate) mod editor;
 mod found_messages;
 mod git_entries;
 mod m8_m10;

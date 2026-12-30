@@ -875,7 +875,11 @@ pub enum CodingMsg {
     RefreshWorkspaceFiles,
     RefreshDiff,
     MarkWorkspaceFileDirty,
-    ReplaceSelectedFileContent(String),
+    /// One step for the undo of the editor. The selection stays unless `selected` names one.
+    EditSelectedFile {
+        content: String,
+        selected: Option<std::ops::Range<usize>>,
+    },
     SaveWorkspaceFile,
     ToggleNewFileForm,
     CreateWorkspaceFile,

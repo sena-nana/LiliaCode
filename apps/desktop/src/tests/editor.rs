@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use lilia_harness::LspServerConfig;
-use nana_ui::runtime::view::StorePath;
+use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{Activate, Entity, IconButton, TextArea, TextSelection};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::OffscreenSnapshots;
@@ -14,8 +14,8 @@ use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage, ParallelChoice
 use crate::store::{
     ComposerEditorFile, ComposerStoreStoreFields, ConversationStoreStoreFields,
     FilesStoreStoreFields, LiveStreamStoreStoreFields, ShellStoreStoreFields,
-    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
-    active_workspace_id, composer_editor_files_untracked,
+    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, active_workspace_id, composer_editor_files_untracked,
 };
 use crate::target_ids;
 
@@ -62,8 +62,15 @@ pub(super) fn language_server(home: &Path) {
     .unwrap();
 }
 
+/// The editor itself does this and then sends [`CodingMsg::MarkWorkspaceFileDirty`].
+pub(crate) fn type_into_store(store: Store<WorkbenchStore>, content: &str) {
+    let files = store.tools().files();
+    files.selected_file_content().set(content.to_owned());
+}
+
 pub(super) fn type_text(desk: &mut Desk, content: &str) {
-    desk.send(CodingMsg::ReplaceSelectedFileContent(content.to_owned()));
+    type_into_store(desk.store(), content);
+    desk.send(CodingMsg::MarkWorkspaceFileDirty);
 }
 
 fn read(root: &Path, path: &str) -> String {
