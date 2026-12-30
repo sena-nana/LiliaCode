@@ -164,6 +164,7 @@ pub(super) struct Task {
     policy: Policy,
     slow: bool,
     transfer: bool,
+    only_reads: bool,
     token: CancelToken,
     work: Work,
     after: Option<After>,
@@ -182,6 +183,7 @@ impl Task {
             policy,
             slow: false,
             transfer: false,
+            only_reads: false,
             token: CancelToken::default(),
             work: Box::new(work),
             after: None,
@@ -197,6 +199,12 @@ impl Task {
     /// Waits for another computer, so the end of the session does not wait for it.
     pub(super) fn transfer(mut self, transfer: bool) -> Self {
         self.transfer = transfer;
+        self
+    }
+
+    /// Is queued for the order alone: nothing is lost when the app closes before it ends.
+    pub(super) fn only_reads(mut self, only_reads: bool) -> Self {
+        self.only_reads = only_reads;
         self
     }
 
@@ -217,6 +225,7 @@ struct Entry {
     key: TaskKey,
     slow: bool,
     transfer: bool,
+    only_reads: bool,
     policy: Policy,
     token: CancelToken,
 }
@@ -253,7 +262,9 @@ impl State {
     fn writes(&self) -> impl Iterator<Item = &Entry> {
         let pending = self.pending.iter().map(|(entry, ..)| entry);
         let unfinished = self.running.iter().chain(pending);
-        unfinished.filter(|entry| entry.policy == Policy::Queue && !entry.token.is_cancelled())
+        unfinished.filter(|entry| {
+            entry.policy == Policy::Queue && !entry.only_reads && !entry.token.is_cancelled()
+        })
     }
 
     fn next_ready(&self) -> Option<usize> {
@@ -378,6 +389,7 @@ impl TaskExecutor {
                 key: task.key,
                 slow: task.slow,
                 transfer: task.transfer,
+                only_reads: task.only_reads,
                 policy: task.policy,
                 token: task.token,
             };

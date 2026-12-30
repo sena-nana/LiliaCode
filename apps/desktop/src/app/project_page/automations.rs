@@ -891,7 +891,7 @@ impl LiliaDesktopApp {
                 None => TaskOutcome::default(),
             }
         });
-        self.run_task(cx, context, work)
+        self.run_task(cx, context, work.only_reads(true))
     }
 }
 

@@ -859,6 +859,7 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
+        only_reads: bool,
         work: impl FnOnce(&LiliaHarnessRuntime) -> SettingsMsg + Send + 'static,
     ) -> Result<(), DesktopError> {
         let harness = self.harness_arc();
@@ -877,7 +878,7 @@ impl LiliaDesktopApp {
                 None => TaskOutcome::done(message),
             }
         });
-        self.run_task(cx, None, work)
+        self.run_task(cx, None, work.only_reads(only_reads))
     }
 
     pub(in crate::app) fn read_web_search(
@@ -885,7 +886,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        self.run_web_search(window_id, cx, |harness| {
+        self.run_web_search(window_id, cx, true, |harness| {
             SettingsMsg::WebSearchRead(web_search_state(harness))
         })
     }
@@ -911,7 +912,7 @@ impl LiliaDesktopApp {
         settings.web_search_has_key().set(None);
         settings.web_search_api_key().set(String::new());
         cx.flush_reactive()?;
-        self.run_web_search(window_id, cx, move |harness| {
+        self.run_web_search(window_id, cx, true, move |harness| {
             let mut cfg = harness.load_web_search_config().unwrap_or_default();
             if cfg.provider != provider_kind {
                 cfg.provider = provider_kind;
@@ -970,7 +971,7 @@ impl LiliaDesktopApp {
         };
 
         let api_key = Some(sent.api_key.clone()).filter(|key| !key.trim().is_empty());
-        self.run_web_search(window_id, cx, move |harness| {
+        self.run_web_search(window_id, cx, false, move |harness| {
             let saved = harness.save_web_search_config(cfg, api_key.as_deref());
             SettingsMsg::WebSearchSaved {
                 window: window_id,
@@ -1020,7 +1021,7 @@ impl LiliaDesktopApp {
                 "不支持的搜索提供方: {provider_raw}"
             )))
         })?;
-        self.run_web_search(window_id, cx, move |harness| {
+        self.run_web_search(window_id, cx, false, move |harness| {
             let saved_cfg = harness.load_web_search_config().unwrap_or_default();
             let cleared = resolve_search_credential_key(&saved_cfg, provider_kind)
                 .map_or(Ok(()), |key| delete_search_api_key(&key));

@@ -721,6 +721,34 @@ fn unfinished_writes_ask_before_the_last_window_closes() {
     assert!(!asks(&mut host, WindowId::PRIMARY));
 }
 
+#[test]
+fn queued_reading_lets_the_last_window_close_but_a_write_behind_it_does_not() {
+    let mut host = Host::open(&[WindowId::PRIMARY]);
+    let asks = |host: &mut Host| {
+        let cx = host.documents.get_mut(&WindowId::PRIMARY);
+        let cx = cx.map(|document| document.context_mut());
+        host.app
+            .window_has_active_work(WindowId::PRIMARY, cx.as_deref())
+    };
+    let queued = |work: Work| {
+        let key = TaskKey::project("p", "read and write");
+        Task::new(WindowId::PRIMARY, key, Policy::Queue, work)
+    };
+    let (read, started, end_read) = gated(TaskOutcome::default);
+    host.submit(queued(Box::new(read)).only_reads(true));
+    started.recv_timeout(TIMEOUT).expect("reads");
+    assert!(!asks(&mut host) && !host.app.tasks.is_saving());
+    let (write, started, end_write) = gated(TaskOutcome::default);
+    host.submit(queued(Box::new(write)));
+    assert!(asks(&mut host) && host.app.tasks.is_saving());
+    end_read.send(()).expect("release");
+    started.recv_timeout(TIMEOUT).expect("writes");
+    assert!(asks(&mut host));
+    end_write.send(()).expect("release");
+    host.settle();
+    assert!(!asks(&mut host));
+}
+
 fn new_task_title(host: &Host, window: WindowId, title: &str) {
     let page = host.store(window).project_page();
     page.new_task().title().set(title.into());

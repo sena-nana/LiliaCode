@@ -1039,7 +1039,8 @@ impl LiliaDesktopApp {
                     title,
                     uncommitted_files: left.map(|left| left.uncommitted_files).unwrap_or_default(),
                 })
-            }),
+            })
+            .only_reads(true),
         )
     }
 
