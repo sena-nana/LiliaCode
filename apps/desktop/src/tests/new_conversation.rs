@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use lilia_harness::{ConversationId, LiliaPermissionMode, ReasoningEffort};
+use lilia_harness::{ConversationId, LiliaHarnessRuntime, LiliaPermissionMode, ReasoningEffort};
 use nana_ui::runtime::DocumentId;
 use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::StorePath;
@@ -13,8 +13,8 @@ use super::support::{ScriptedAdapter, text};
 use crate::messages::{ConversationMsg, ConversationSelectionPayload, DesktopMessage, ShellMsg};
 use crate::store::{
     ComposerStoreStoreFields, ConversationModes, ConversationStoreStoreFields,
-    ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStoreStoreFields,
-    parse_lilia_permission_mode,
+    LiveStreamStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
+    WorkbenchStoreStoreFields, parse_lilia_permission_mode,
 };
 
 const MAIN: WindowId = WindowId::PRIMARY;
@@ -89,6 +89,16 @@ impl Windows {
             },
             plan: composer.plan_mode_enabled,
         }
+    }
+
+    fn with_conversation<T>(
+        &self,
+        conversation: &str,
+        act: impl FnOnce(&LiliaHarnessRuntime, &ConversationId) -> T,
+    ) -> T {
+        let harness = self.desk.app.harness_arc();
+        let id = ConversationId::new(conversation).unwrap();
+        act(&harness.read().unwrap(), &id)
     }
 
     fn modes(&self, conversation: &str) -> ConversationModes {
@@ -396,4 +406,111 @@ fn an_edit_in_one_window_leaves_the_draft_of_the_other_to_be_kept() {
 
     windows.write(OTHER, "另一个窗口的草稿");
     assert_eq!(kept(&mut windows), "另一个窗口的草稿");
+}
+
+#[test]
+fn both_windows_of_a_conversation_show_its_modes() {
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut windows = Windows::open(home.path(), root.path());
+    windows.choose(MAIN, "ask", "auto");
+    let project = windows.project("shared");
+    let blank = {
+        let harness = windows.desk.app.harness_arc();
+        let harness = harness.read().unwrap();
+        let project = lilia_harness::ProjectId::new(&project).unwrap();
+        let title = lilia_harness::DEFAULT_CONVERSATION_TITLE;
+        let made = harness.create_conversation(Some(&project), title);
+        made.unwrap().id.as_str().to_owned()
+    };
+    windows.send(OTHER, ShellMsg::SelectConversation(blank.clone()));
+    windows.choose(MAIN, "bypass", "high");
+    assert_eq!(windows.shown(OTHER), ASK);
+    windows.send(MAIN, ShellMsg::NewConversationInProject(project));
+    assert_eq!(windows.active(MAIN), blank);
+
+    let of = |permission, plan| ConversationModes {
+        permission,
+        plan,
+        ..FREE
+    };
+    let assert_both = |windows: &Windows, modes| {
+        assert_eq!(windows.modes(&blank), modes);
+        assert_eq!(
+            [MAIN, OTHER].map(|window| windows.shown(window)),
+            [modes; 2]
+        );
+    };
+    use LiliaPermissionMode::{Ask, Bypass};
+    assert_both(&windows, of(Bypass, false));
+    windows.send(MAIN, ConversationMsg::TogglePlanMode);
+    assert_both(&windows, of(Bypass, true));
+    windows.send(MAIN, ConversationMsg::TogglePlanMode);
+    assert_both(&windows, of(Bypass, false));
+    windows.send(OTHER, ConversationMsg::TogglePlanMode);
+    let ask = ConversationMsg::SetConversationPermissionMode("ask".into());
+    windows.send(MAIN, ask);
+    assert_both(&windows, of(Ask, false));
+
+    // The phone approves a plan.
+    windows.send(MAIN, ConversationMsg::TogglePlanMode);
+    windows.with_conversation(&blank, |harness, id| {
+        harness.set_conversation_plan_mode(id, false).unwrap();
+    });
+    for window in [MAIN, OTHER] {
+        windows.send(window, ShellMsg::RunStatesChanged);
+    }
+    assert_both(&windows, of(Ask, false));
+}
+
+#[test]
+fn a_queued_message_has_the_modes_that_were_shown() {
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut windows = Windows::open(home.path(), root.path());
+    let project = windows.project("queued");
+    windows.select_project(MAIN, &project);
+    let begun = windows.begin(MAIN);
+    windows.choose(MAIN, "ask", "auto");
+    windows.send(MAIN, ConversationMsg::TogglePlanMode);
+    windows.with_conversation(&begun, |harness, id| {
+        let free = harness.set_conversation_lilia_permission_mode(id, FREE.permission);
+        free.unwrap();
+        harness.set_conversation_plan_mode(id, false).unwrap();
+    });
+    let live = windows.desk.store().conversation().live();
+    live.generating_conversation_ids()
+        .set([begun.clone()].into());
+    windows.write(MAIN, "之后再做");
+    windows.send(MAIN, ConversationMsg::SubmitPrompt);
+    let shown = ConversationModes { plan: true, ..ASK };
+    assert_eq!(windows.modes(&begun), shown);
+    assert_eq!(windows.shown(MAIN), shown);
+}
+
+#[test]
+fn a_page_whose_modes_cannot_be_kept_begins_nothing() {
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut windows = Windows::open(home.path(), root.path());
+    let project = windows.project("blocked");
+    windows.select_project(MAIN, &project);
+    windows.choose(MAIN, "ask", "auto");
+    windows.choose(OTHER, "bypass", "high");
+    windows.write(MAIN, "开始");
+    let conversations = |windows: &Windows| {
+        let harness = windows.desk.app.harness_arc();
+        let harness = harness.read().unwrap();
+        harness.list_conversations().unwrap().len()
+    };
+    let before = conversations(&windows);
+    let file = home.path().join("agent/permission_modes.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(
+        windows
+            .desk
+            .try_send(ConversationMsg::SubmitPrompt)
+            .is_err()
+    );
+    assert_eq!(conversations(&windows), before);
+    assert_eq!(windows.active(MAIN), "");
+    assert_eq!(windows.draft(MAIN), "开始");
 }

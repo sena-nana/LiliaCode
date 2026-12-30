@@ -440,12 +440,9 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         conversation_id: &ConversationId,
     ) -> LiliaPermissionMode {
-        let own = self
-            .engine
-            .permission_modes()
-            .own_lilia_mode(conversation_id);
-        own.unwrap_or_else(|| {
-            self.engine.default_lilia_permission_mode(
+        let chosen = self.engine.permission_modes().chosen_mode(conversation_id);
+        chosen.unwrap_or_else(|| {
+            self.engine.unchosen_lilia_permission_mode(
                 Some(&self.effective_profile_id_for_conversation(conversation_id)),
                 self.default_permission_mode,
             )
@@ -488,12 +485,13 @@ impl<'a> LiliaConversationBridge<'a> {
 
     /// What `conversation_id` may do no longer changes with what is chosen elsewhere. As long as
     /// nothing was chosen anywhere, its agent decides that.
-    fn pin_permission_mode(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
-        let modes = self.engine.permission_modes();
-        match modes.global_default() {
-            Some(mode) => modes.pin_mode(conversation_id, mode),
-            None => Ok(()),
-        }
+    pub(crate) fn pin_permission_mode(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<(), HarnessError> {
+        self.engine
+            .permission_modes()
+            .pin_mode(conversation_id, None)
     }
 
     pub fn set_conversation_permission_mode(
@@ -727,7 +725,10 @@ impl<'a> LiliaConversationBridge<'a> {
         title: &str,
     ) -> Result<ProductConversation, HarnessError> {
         let made = create_conversation_in(self.product_store, project_id, title, None)?;
-        self.pin_permission_mode(&made.id)?;
+        if let Err(error) = self.pin_permission_mode(&made.id) {
+            let _ = self.delete_conversation(&made.id);
+            return Err(error);
+        }
         Ok(made)
     }
 
@@ -3885,9 +3886,10 @@ impl<'a> LiliaConversationBridge<'a> {
                 .set_enabled(&new_conversation.id, true);
         }
         let modes = self.engine.permission_modes();
-        match modes.own_lilia_mode(conversation_id) {
-            Some(mode) => modes.pin_mode(&new_conversation.id, mode)?,
-            None => self.pin_permission_mode(&new_conversation.id)?,
+        let own = modes.own_lilia_mode(conversation_id);
+        if let Err(error) = modes.pin_mode(&new_conversation.id, own) {
+            let _ = self.delete_conversation(&new_conversation.id);
+            return Err(error);
         }
         if let Some(provider_override) = self.conversation_provider_override(conversation_id) {
             let _ = self
@@ -4487,6 +4489,9 @@ impl<'a> LiliaConversationBridge<'a> {
             let plan_mode_exit = plan_approved
                 .then(|| plan_modes.exit_until_dropped(conversation_id))
                 .transpose()?;
+            if plan_approved {
+                self.engine.run_states().report_change();
+            }
 
             let session = self.ensure_conversation_session(conversation_id)?;
             let pre_resolve_seq = session.next_event_sequence;

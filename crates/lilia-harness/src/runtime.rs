@@ -1674,6 +1674,15 @@ impl LiliaHarnessRuntime {
             .conversation_lilia_permission_mode(conversation_id)
     }
 
+    /// What the conversation may do no longer changes with the global mode.
+    pub fn pin_conversation_permission_mode(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<(), HarnessError> {
+        self.conversation_bridge()
+            .pin_permission_mode(conversation_id)
+    }
+
     pub fn set_conversation_lilia_permission_mode(
         &self,
         conversation_id: &ConversationId,

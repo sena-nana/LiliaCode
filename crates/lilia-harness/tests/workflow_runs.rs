@@ -973,6 +973,13 @@ fn each_step_has_the_mode_it_was_given_when_the_run_started() {
         assert_eq!(modes_of_steps(2), [AutoEdit, Ask]);
         assert_eq!(run.join().unwrap().status, Status::Completed);
     });
+
+    // The user goes on in the last one.
+    let chat = conversation(&only_run(&runtime));
+    runtime.pin_conversation_permission_mode(&chat).unwrap();
+    runtime.set_global_lilia_permission_mode(Ask).unwrap();
+    let mode = runtime.conversation_lilia_permission_mode(&chat);
+    assert_eq!(mode, Bypass);
 }
 
 fn in_conversation(id: &str, conversation: &ConversationId) -> SaveAutomationInput {

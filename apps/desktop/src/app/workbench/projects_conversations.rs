@@ -478,23 +478,17 @@ impl LiliaDesktopApp {
             Some(project) if project.archive == ProjectArchiveState::Active => project,
             _ => self.harness_read().ensure_default_workspace_project()?,
         };
-        let created = self
-            .harness_read()
-            .create_conversation(Some(&target_project.id), title)?;
-        let _ = self
-            .harness_read()
-            .ensure_conversation_session(&created.id)?;
-        self.apply_project_defaults_to_conversation(&target_project, &created.id);
+        let created = {
+            let guard = self.harness_read();
+            create_prepared_conversation(&guard, &target_project.id, title, |id| {
+                apply_project_defaults(&guard, &target_project, id)
+            })?
+        };
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
         let resolved_project_id = target_project.id.as_str().to_owned();
-        self.activate_created_conversation(
-            window_id,
-            cx,
-            &resolved_project_id,
-            created.id.as_str(),
-        )?;
+        self.activate_created_conversation(window_id, cx, &resolved_project_id, created.as_str())?;
         self.show_toast(store, "success", format!("已创建任务：{title}"));
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
@@ -530,7 +524,7 @@ impl LiliaDesktopApp {
                 shell.active_conversation_id().get_untracked(),
             )
         } else {
-            self.create_bound_conversation(project_id)?
+            self.create_bound_conversation(project_id, None)?
         };
         if let Some(mode) = inherited_mode {
             self.switch_session_mode(&conversation_id, mode)?;
@@ -1072,7 +1066,7 @@ impl LiliaDesktopApp {
         {
             let active_project = store.shell().active_project_id().get_untracked();
             let (resolved_project_id, new_conversation_id) =
-                self.create_bound_conversation(&active_project)?;
+                self.create_bound_conversation(&active_project, None)?;
             self.activate_created_conversation(
                 window_id,
                 cx,

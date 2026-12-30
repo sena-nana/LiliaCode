@@ -695,6 +695,7 @@ impl LiliaDesktopApp {
         if prompt.trim().is_empty() && attachments.is_empty() {
             return Ok(());
         }
+        self.hold_to_shown_modes(store)?;
         let editor = self.capture_editor_context(window_id, cx);
         self.clear_active_draft(window_id, cx);
         self.persistence.remove_conversation_draft(&conversation_id);

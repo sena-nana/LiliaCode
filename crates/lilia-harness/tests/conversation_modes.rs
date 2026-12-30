@@ -79,6 +79,24 @@ fn a_mode_chosen_elsewhere_reaches_no_conversation_there_is() {
 }
 
 #[test]
+fn a_conversation_whose_mode_cannot_be_kept_is_not_made() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("workspace")).unwrap();
+    let runtime = open(home.path(), &ScriptedAdapter::with_script(|_| text("done")));
+    runtime
+        .set_global_lilia_permission_mode(LiliaPermissionMode::Ask)
+        .unwrap();
+    let source = runtime.create_conversation(None, "source").unwrap().id;
+    let before = runtime.list_conversations().unwrap();
+    let file = home.path().join("agent/permission_modes.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(runtime.create_conversation(None, "new").is_err());
+    assert!(runtime.fork_conversation(&source, None).is_err());
+    assert_eq!(runtime.list_conversations().unwrap(), before);
+}
+
+#[test]
 fn a_turn_at_work_keeps_its_mode_when_another_conversation_changes_its_own() {
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("workspace");

@@ -110,6 +110,14 @@ impl ConversationRunStates {
         *lock(&self.listener) = listener;
     }
 
+    /// Something that is shown with the states changed during a run.
+    pub(crate) fn report_change(&self) {
+        let listener = lock(&self.listener).clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+
     /// Called like the listener when a conversation neither runs nor waits for the user any more.
     pub(crate) fn on_settled(&self, settled: Settled) {
         lock(&self.settled).push(settled);

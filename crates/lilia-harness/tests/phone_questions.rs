@@ -183,6 +183,29 @@ fn a_plan_is_revised_and_then_approved() {
 }
 
 #[test]
+fn it_is_told_that_an_approved_plan_ended_the_plan_mode() {
+    let fixture = Fixture::new(vec![plan("draft")]);
+    let (runtime, conversation) = (&fixture.runtime, &fixture.conversation);
+    runtime
+        .set_conversation_plan_mode(conversation, true)
+        .unwrap();
+    fixture.prompt();
+    let (told, tells) = mpsc::channel();
+    let listener = move || told.send(()).unwrap_or_default();
+    runtime.run_states().set_listener(Some(Arc::new(listener)));
+    fixture.adapter.set_script(move |_| {
+        // Once for the run that goes on, once for the plan.
+        for _ in 0..2 {
+            tells.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        text("done")
+    });
+    let shown = fixture.shown();
+    let done = fixture.answer(&shown, json!("yes"), "").unwrap();
+    assert_eq!(done["status"], "completed");
+}
+
+#[test]
 fn a_late_approval_does_not_touch_the_turn_that_revises_the_plan() {
     let fixture = Fixture::new(vec![plan("first draft")]);
     let (runtime, conversation) = (&fixture.runtime, &fixture.conversation);

@@ -167,21 +167,38 @@ pub(in crate::app) fn apply_project_defaults(
     guard: &LiliaHarnessRuntime,
     project: &Project,
     conversation_id: &ConversationId,
-) {
+) -> Result<(), HarnessError> {
     let NewConversationChoice {
         permission,
         reasoning_effort,
         plan,
     } = project_choice(project);
     if let Some(mode) = permission {
-        let _ = guard.set_conversation_lilia_permission_mode(conversation_id, mode);
+        guard.set_conversation_lilia_permission_mode(conversation_id, mode)?;
     }
     if let Some(effort) = reasoning_effort {
-        let _ = guard.set_conversation_reasoning_effort(conversation_id, effort);
+        guard.set_conversation_reasoning_effort(conversation_id, effort)?;
     }
     if let Some(plan) = plan {
-        let _ = guard.set_conversation_plan_mode(conversation_id, plan);
+        guard.set_conversation_plan_mode(conversation_id, plan)?;
     }
+    Ok(())
+}
+
+/// None is left behind if it cannot be prepared.
+pub(super) fn create_prepared_conversation(
+    guard: &LiliaHarnessRuntime,
+    project: &ProjectId,
+    title: &str,
+    prepare: impl FnOnce(&ConversationId) -> Result<(), HarnessError>,
+) -> Result<ConversationId, HarnessError> {
+    let id = guard.create_conversation(Some(project), title)?.id;
+    let prepared = guard.ensure_conversation_session(&id);
+    if let Err(error) = prepared.and_then(|_| prepare(&id)) {
+        let _ = guard.delete_conversation(&id);
+        return Err(error);
+    }
+    Ok(id)
 }
 
 /// How a new conversation of `project` works: as chosen on its page, else as the project says,
@@ -213,6 +230,17 @@ fn conversation_modes(
         permission: guard.conversation_lilia_permission_mode(conversation_id),
         reasoning_effort: guard.conversation_reasoning_effort(conversation_id),
         plan: guard.is_conversation_plan_mode(conversation_id),
+    }
+}
+
+fn shown_modes(store: Store<WorkbenchStore>) -> ConversationModes {
+    let composer = store.conversation().composer();
+    ConversationModes {
+        permission: parse_lilia_permission_mode(&composer.permission_mode().get_untracked()),
+        reasoning_effort: parse_reasoning_effort(
+            &composer.conversation_reasoning_effort().get_untracked(),
+        ),
+        plan: composer.plan_mode_enabled().get_untracked(),
     }
 }
 
@@ -561,6 +589,11 @@ impl LiliaDesktopApp {
                 self.answer_project_commands(window_id, cx, allowed)?;
             }
             ShellMsg::RunStatesChanged => {
+                // An approved plan ends the plan mode.
+                if let Some(session) = self.windows.get(&window_id) {
+                    let shown = session.store.shell().active_conversation_id();
+                    self.show_modes_of(&shown.get_untracked());
+                }
                 self.sync_run_states(window_id, cx)?;
                 // The agent may have changed plugins.
                 self.refresh_plugin_interfaces(cx)?;
@@ -996,38 +1029,42 @@ impl LiliaDesktopApp {
         })
     }
 
-    /// The project's blank session, or a new one bound to it.
+    /// The project's blank session, or a new one bound to it, that works as `shown` or else as the
+    /// project says.
     pub(in crate::app) fn create_bound_conversation(
         &self,
         preferred_project_id: &str,
+        shown: Option<ConversationModes>,
     ) -> Result<(String, String), DesktopError> {
         let project = match self.resolve_existing_project(preferred_project_id)? {
             Some(project) if project.archive == ProjectArchiveState::Active => project,
             _ => self.harness_read().ensure_default_workspace_project()?,
         };
-        let conversation_id = match self.reusable_blank_conversation(&project.id) {
-            Some(conversation_id) => {
-                let guard = self.harness_read();
-                let modes = new_conversation_modes(&guard, Some(&project), Default::default());
-                guard.set_conversation_lilia_permission_mode(&conversation_id, modes.permission)?;
-                guard
-                    .set_conversation_reasoning_effort(&conversation_id, modes.reasoning_effort)?;
-                conversation_id
-            }
-            None => {
-                self.harness_read()
-                    .create_conversation(
-                        Some(&project.id),
-                        lilia_harness::DEFAULT_CONVERSATION_TITLE,
-                    )?
-                    .id
+        let blank = self.reusable_blank_conversation(&project.id);
+        let bound = {
+            let guard = self.harness_read();
+            let modes = shown.unwrap_or_else(|| {
+                new_conversation_modes(&guard, Some(&project), Default::default())
+            });
+            let prepare = |id: &ConversationId| {
+                if modes.plan || shown.is_some() {
+                    guard.set_conversation_plan_mode(id, modes.plan)?;
+                }
+                guard.set_conversation_reasoning_effort(id, modes.reasoning_effort)?;
+                guard.set_conversation_lilia_permission_mode(id, modes.permission)
+            };
+            if let Some(blank) = &blank {
+                let session = guard.ensure_conversation_session(blank);
+                session.and_then(|_| prepare(blank)).map(|()| blank.clone())
+            } else {
+                let title = lilia_harness::DEFAULT_CONVERSATION_TITLE;
+                create_prepared_conversation(&guard, &project.id, title, prepare)
             }
         };
-        let _ = self
-            .harness_read()
-            .ensure_conversation_session(&conversation_id)?;
-        self.apply_project_defaults_to_conversation(&project, &conversation_id);
-        self.show_modes_of(conversation_id.as_str());
+        if let Some(blank) = blank {
+            self.show_modes_of(blank.as_str());
+        }
+        let conversation_id = bound?;
         Ok((
             project.id.as_str().to_owned(),
             conversation_id.as_str().to_owned(),
@@ -1040,21 +1077,13 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         project_id: &str,
     ) -> Result<(String, String), DesktopError> {
-        let (project, conversation) = self.create_bound_conversation(project_id)?;
+        // The defaults may have changed since the page was shown.
+        let session = self.windows.get(&window_id);
+        let shown = session.map(|session| shown_modes(session.store));
+        let (project, conversation) = self.create_bound_conversation(project_id, shown)?;
         if let Some(session) = self.windows.get_mut(&window_id) {
             let page = session.new_page(project_id);
             session.new_pages[page].conversation = conversation.clone();
-            // As the page showed it: the defaults may have changed since.
-            let shown = session.store.conversation().composer();
-            let permission = parse_lilia_permission_mode(&shown.permission_mode().get_untracked());
-            let effort = shown.conversation_reasoning_effort().get_untracked();
-            let plan = shown.plan_mode_enabled().get_untracked();
-            let id = ConversationId::new(&conversation).map_err(HarnessError::from)?;
-            let harness = self.harness.read().expect("harness lock poisoned");
-            harness.set_conversation_plan_mode(&id, plan)?;
-            harness.set_conversation_lilia_permission_mode(&id, permission)?;
-            harness.set_conversation_reasoning_effort(&id, parse_reasoning_effort(&effort))?;
-            drop(harness);
             let refused = session.store.conversation().composer().refused_files();
             refused.update(|refused| {
                 if let Some(files) = refused.remove("") {
@@ -1062,26 +1091,33 @@ impl LiliaDesktopApp {
                 }
             });
         }
-        self.show_modes_of(&conversation);
         Ok((project, conversation))
     }
 
-    /// Before a turn starts: the conversation shown in `store` may do no more than is shown.
-    pub(in crate::app) fn hold_to_shown_permission(
+    /// When the user sends something: the conversation shown in `store` may do no more than is
+    /// shown now, whatever is chosen elsewhere until its turn starts.
+    pub(in crate::app) fn hold_to_shown_modes(
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
         let conversation = store.shell().active_conversation_id().get_untracked();
-        let Ok(id) = ConversationId::new(conversation) else {
+        let Ok(id) = ConversationId::new(&conversation) else {
             return Ok(());
         };
-        let shown = store.conversation().composer().permission_mode();
-        let shown = parse_lilia_permission_mode(&shown.get_untracked());
-        let harness = self.harness_read();
-        let mode = harness.conversation_lilia_permission_mode(&id);
-        if shown.at_most(mode) != mode {
-            harness.set_conversation_lilia_permission_mode(&id, shown)?;
+        let shown = shown_modes(store);
+        {
+            let harness = self.harness_read();
+            harness.pin_conversation_permission_mode(&id)?;
+            let modes = conversation_modes(&harness, &id);
+            let permission = shown.permission.at_most(modes.permission);
+            if permission != modes.permission {
+                harness.set_conversation_lilia_permission_mode(&id, permission)?;
+            }
+            if shown.plan && !modes.plan {
+                harness.set_conversation_plan_mode(&id, true)?;
+            }
         }
+        self.show_modes_of(&conversation);
         Ok(())
     }
 
@@ -1097,14 +1133,6 @@ impl LiliaDesktopApp {
                 show_modes(session.store, modes);
             }
         }
-    }
-
-    pub(in crate::app) fn apply_project_defaults_to_conversation(
-        &self,
-        project: &Project,
-        conversation_id: &ConversationId,
-    ) {
-        apply_project_defaults(&self.harness_read(), project, conversation_id);
     }
 
     pub(super) fn resolve_existing_project(

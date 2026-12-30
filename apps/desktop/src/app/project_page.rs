@@ -472,13 +472,13 @@ fn create_conversation(
     let started = harness
         .ensure_conversation_session(&conversation)
         .map_err(failed)
-        .and_then(|_| prepare(&conversation));
+        .and_then(|_| prepare(&conversation))
+        .and_then(|()| apply_project_defaults(harness, &project, &conversation).map_err(failed));
     if let Err(message) = started {
         // The user is told what went wrong; an empty conversation left over does no harm.
         let _ = harness.delete_conversation(&conversation);
         return Err(message);
     }
-    apply_project_defaults(harness, &project, &conversation);
     Ok(conversation)
 }
 
