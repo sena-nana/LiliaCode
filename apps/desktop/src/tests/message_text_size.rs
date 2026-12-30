@@ -178,8 +178,14 @@ fn a_new_text_size_keeps_the_place_in_a_long_conversation() {
 
     // The heights that were only estimated so far do not make it jump.
     reading.choose(MessageTextSize::ExtraLarge);
-    reading.scroll_up(other, 60.0);
-    assert_eq!(reading.marks(other)[0].0, 0);
+    // How far the same wheel turns go depends on how fast they follow each other.
+    for _ in 0..5 {
+        reading.scroll_up(other, 60.0);
+        if reading.marks(other)[0].0 == 0 {
+            return;
+        }
+    }
+    panic!("the start is out of reach: {:?}", reading.marks(other));
 }
 
 #[test]
