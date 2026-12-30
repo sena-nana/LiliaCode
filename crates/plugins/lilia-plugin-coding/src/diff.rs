@@ -96,6 +96,8 @@ pub struct DiffFile {
 struct PendingFile {
     old_path: Option<String>,
     new_path: Option<String>,
+    /// A `---` or `+++` line was read.
+    has_side_lines: bool,
     fallback_path: Option<String>,
     created: bool,
     deleted: bool,
@@ -154,12 +156,12 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
     for raw_line in diff.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
-        if let Some((old_header, new_header)) = parse_diff_git_header(line) {
+        if let Some(sides) = line.strip_prefix("diff --git ") {
             flush_file(&mut files, &mut current_file, &mut current_hunk);
             rem_old = 0;
             rem_new = 0;
             current_file = Some(PendingFile {
-                fallback_path: Some(new_header.or(old_header).unwrap_or_default()),
+                fallback_path: same_path_on_both_sides(sides),
                 ..Default::default()
             });
             continue;
@@ -207,6 +209,14 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         {
             file.created |= line.starts_with("new file mode ");
             file.deleted |= line.starts_with("deleted file mode ");
+            let from = ["rename from ", "copy from "];
+            if let Some(path) = from.iter().find_map(|start| line.strip_prefix(start)) {
+                file.old_path = Some(unquoted_path(path));
+            }
+            let to = ["rename to ", "copy to "];
+            if let Some(path) = to.iter().find_map(|start| line.strip_prefix(start)) {
+                file.new_path = Some(unquoted_path(path));
+            }
         }
 
         if let Some(old_spec) = line.strip_prefix("--- ") {
@@ -215,7 +225,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
                 || current_hunk.is_some()
                 || current_file
                     .as_ref()
-                    .is_some_and(|file| file.old_path.is_some() || file.new_path.is_some())
+                    .is_some_and(|file| file.has_side_lines)
             {
                 flush_file(&mut files, &mut current_file, &mut current_hunk);
                 rem_old = 0;
@@ -224,6 +234,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
             }
             if let Some(file) = current_file.as_mut() {
                 file.old_path = parsed;
+                file.has_side_lines = true;
             }
             continue;
         }
@@ -232,6 +243,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
             let parsed = parse_header_path(new_spec, "b/");
             let file = current_file.get_or_insert_with(PendingFile::default);
             file.new_path = parsed;
+            file.has_side_lines = true;
             continue;
         }
 
@@ -400,66 +412,21 @@ pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> 
     Some(out)
 }
 
-fn parse_diff_git_header(line: &str) -> Option<(Option<String>, Option<String>)> {
-    let rest = line.strip_prefix("diff --git ")?;
-    // Without renames both sides name the same path, which may contain spaces.
-    if let Some(both) = rest.strip_prefix("a/")
-        && both.len() % 2 == 1
-        && let Some((first, second)) = both.split_at_checked((both.len() - 3) / 2)
-        && second.strip_prefix(" b/") == Some(first)
-    {
-        return Some((Some(first.to_owned()), Some(first.to_owned())));
-    }
-    let mut parts = split_git_diff_paths(rest)?;
-    let second = parts.pop().and_then(|p| normalize_git_path(&p, "b/"));
-    let first = parts.pop().and_then(|p| normalize_git_path(&p, "a/"));
-    Some((first, second))
-}
-
-fn split_git_diff_paths(rest: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut chars = rest.char_indices().peekable();
-    while let Some((idx, ch)) = chars.peek().copied() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == '"' {
-            chars.next();
-            let mut quoted = String::new();
-            let mut escaped = false;
-            for (_, c) in chars.by_ref() {
-                if c == '"' && !escaped {
-                    break;
-                }
-                escaped = c == '\\' && !escaped;
-                quoted.push(c);
-            }
-            out.push(unquote(&quoted));
-        } else {
-            let start = idx;
-            let mut end = rest.len();
-            for (pos, c) in chars.by_ref() {
-                if c.is_whitespace() {
-                    end = pos;
-                    break;
-                }
-            }
-            out.push(rest[start..end].to_owned());
-        }
-    }
-    if out.len() == 2 { Some(out) } else { None }
+/// The path in what follows `diff --git `, if both sides name the same one. It may contain spaces.
+fn same_path_on_both_sides(sides: &str) -> Option<String> {
+    let (old, new) = sides.split_at_checked(sides.len() / 2)?;
+    let old = parse_header_path(old, "a/")?;
+    (parse_header_path(new.strip_prefix(' ')?, "b/")? == old).then_some(old)
 }
 
 fn parse_header_path(raw: &str, git_prefix: &str) -> Option<String> {
     let without_ts = raw.split('\t').next().unwrap_or(raw).trim();
-    match without_ts
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-    {
-        Some(quoted) => normalize_git_path(&unquote(quoted), git_prefix),
-        None => normalize_git_path(without_ts, git_prefix),
-    }
+    normalize_git_path(&unquoted_path(without_ts), git_prefix)
+}
+
+fn unquoted_path(raw: &str) -> String {
+    let quoted = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    quoted.map_or_else(|| raw.to_owned(), unquote)
 }
 
 /// Reverses the C-style quoting git uses for paths with special characters.

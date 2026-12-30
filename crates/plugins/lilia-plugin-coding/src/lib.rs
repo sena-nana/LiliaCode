@@ -458,6 +458,48 @@ new file mode 100644
     }
 
     #[test]
+    fn renamed_files_with_spaces_stay_files_of_their_own() {
+        let repo = tempdir().expect("git tempdir");
+        let root = repo.path();
+        init_temp_git_repo(root);
+        fs::write(root.join("a.bin"), [0, 1, 2]).unwrap();
+        fs::write(root.join("read me.md"), "one\ntwo\nthree\nfour\n").unwrap();
+        fs::write(root.join("x y.md"), "same\n").unwrap();
+        fs::write(root.join("图 1.md"), "picture\n").unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "files"]);
+        fs::write(root.join("a.bin"), [0, 3, 4]).unwrap();
+        run_git(root, &["mv", "read me.md", "new name.md"]);
+        fs::write(root.join("new name.md"), "one\ntwo\nthree\n4\n").unwrap();
+        run_git(root, &["mv", "x y.md", "x z.md"]);
+        run_git(root, &["mv", "图 1.md", "图 2.md"]);
+        run_git(root, &["add", "."]);
+
+        let diff = Command::new("git")
+            .args(["diff", "--cached", "--find-renames=50%"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let files = parse_unified_diff(std::str::from_utf8(&diff.stdout).unwrap());
+        let read: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let old = file.old_path.as_deref().unwrap();
+                (old, file.path.as_str(), file.is_binary, file.hunks.len())
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("a.bin", "a.bin", true, 0),
+                ("read me.md", "new name.md", false, 1),
+                ("x y.md", "x z.md", false, 0),
+                ("图 1.md", "图 2.md", false, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn git_status_diff_and_worktree_list_inspect_real_temp_repo() {
         let non_git = tempdir().expect("non-git tempdir");
         let non_git_sandbox = WorkspaceSandbox::new(non_git.path()).expect("sandbox");
