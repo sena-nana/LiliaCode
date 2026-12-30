@@ -1569,3 +1569,53 @@ fn a_rewritten_picture_is_shown_anew() {
         windows.turn_until_idle();
     }
 }
+
+#[test]
+fn image_tabs_of_a_project_that_is_not_shown_keep_no_picture() {
+    let mut windows = TwoWindows::open();
+    let place = windows.main_root.join("pic.png");
+    super::write_sample_png(&place, 2, 1, &[200; 8]);
+    let shown = |running: &Running| {
+        let files = running.store(MAIN).tools().files();
+        Some(files.selected_file_image().get_untracked()?.size())
+    };
+    windows.dispatch(MAIN, CodingMsg::SelectWorkspaceFile("pic.png".into()));
+    windows
+        .running
+        .turn_until("the picture is shown", |running| {
+            shown(running) == Some([2, 1])
+        });
+    let here = windows.main_conversation.clone();
+    let there = windows.other_conversation.clone();
+    let leave = |windows: &mut TwoWindows| {
+        windows.show(MAIN, &there);
+        windows.running.turn_until("the tab waits", |running| {
+            let files = running.store(MAIN).tools().files();
+            let stashed = files.stashed_open_files().get_untracked();
+            assert!(
+                stashed
+                    .iter()
+                    .flat_map(|it| &it.tabs)
+                    .all(|tab| tab.image.is_none())
+            );
+            !stashed.is_empty() && shown(running).is_none()
+        });
+    };
+    leave(&mut windows);
+    windows.show(MAIN, &here);
+    windows
+        .running
+        .turn_until("the picture is shown again", |running| {
+            shown(running) == Some([2, 1])
+        });
+    leave(&mut windows);
+    std::fs::remove_file(place).unwrap();
+    windows.show(MAIN, &here);
+    windows
+        .running
+        .turn_until("the tab closes with its file gone", |running| {
+            let files = running.store(MAIN).tools().files();
+            files.stashed_open_files().get_untracked().is_empty()
+                && files.open_files().get_untracked().is_empty()
+        });
+}

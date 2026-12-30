@@ -714,6 +714,21 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
+            CodingMsg::WorkspaceImageNotRead {
+                project_id,
+                rel_path,
+                error,
+            } => {
+                if let Some(session) = self.windows.get(&window_id)
+                    && active_workspace_id(session.store) == project_id
+                {
+                    let store = session.store;
+                    Self::remove_tab_from_open_files(store, &rel_path);
+                    self.show_toast(store, "error", error);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
             CodingMsg::WorkspaceFileLoadFailed { error } => {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;

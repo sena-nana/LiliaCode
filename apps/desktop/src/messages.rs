@@ -1024,6 +1024,11 @@ pub enum CodingMsg {
         language: String,
         diagnostics: Option<Vec<crate::store::LspDiagnosticRow>>,
     },
+    WorkspaceImageNotRead {
+        project_id: String,
+        rel_path: String,
+        error: String,
+    },
     WorkspaceFileLoadFailed {
         error: String,
     },

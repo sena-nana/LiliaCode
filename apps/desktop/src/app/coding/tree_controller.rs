@@ -336,7 +336,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         Self::sync_active_tab_into_open_files(store);
         let active_project = active_workspace_id(store);
-        Self::sync_open_files_project_tabs(store, &active_project);
+        self.sync_open_files_project_tabs(store, &active_project);
 
         let root = self.active_workspace_root(store)?;
         if let Some(ref dir) = root

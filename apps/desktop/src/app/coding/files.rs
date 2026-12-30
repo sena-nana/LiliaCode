@@ -306,6 +306,7 @@ impl LiliaDesktopApp {
     }
 
     pub(in crate::app) fn sync_open_files_project_tabs(
+        &self,
         store: Store<WorkbenchStore>,
         active_project_id: &str,
     ) {
@@ -316,7 +317,7 @@ impl LiliaDesktopApp {
             .get_untracked();
         if prev_project != active_project_id {
             if !prev_project.is_empty() {
-                let current_tabs = store.tools().files().open_files().get_untracked();
+                let mut current_tabs = store.tools().files().open_files().get_untracked();
                 let current_active = store.tools().files().selected_file_path().get_untracked();
                 let fallback_active = if current_active.is_empty() {
                     current_tabs
@@ -331,6 +332,9 @@ impl LiliaDesktopApp {
                 let mut stashed = store.tools().files().stashed_open_files().get_untracked();
                 stashed.retain(|entry| entry.project_id != prev_project);
                 if !current_tabs.is_empty() {
+                    for tab in &mut current_tabs {
+                        tab.image = None;
+                    }
                     stashed.push(StashedProjectTabs {
                         project_id: prev_project,
                         active_path: fallback_active,
@@ -361,6 +365,7 @@ impl LiliaDesktopApp {
                 } else {
                     Self::clear_selected_file_fields(store);
                 }
+                self.read_images_of_tabs(store, active_project_id, &restored.tabs);
             } else {
                 store.tools().files().open_files().set(Vec::new());
                 Self::clear_selected_file_fields(store);
@@ -383,13 +388,55 @@ impl LiliaDesktopApp {
         }
     }
 
+    fn read_images_of_tabs(
+        &self,
+        store: Store<WorkbenchStore>,
+        project_id: &str,
+        tabs: &[OpenFileTab],
+    ) {
+        let images = tabs.iter().filter(|tab| tab.is_image);
+        let paths: Vec<_> = images.map(|tab| (tab.path.clone(), tab.private)).collect();
+        let window = WindowId(store.shell().window().get_untracked());
+        let (false, Ok(Some(root)), Some(dispatch_ctx)) = (
+            paths.is_empty(),
+            self.active_workspace_root(store),
+            self.dispatch_context_for(window, None),
+        ) else {
+            return;
+        };
+        let project_id = project_id.to_owned();
+        std::thread::spawn(move || {
+            for (rel_path, private) in paths {
+                let project_id = project_id.clone();
+                let read = match read_workspace_image_payload(&root, &rel_path) {
+                    Ok((mtime_nanos, content_hash, image)) => {
+                        CodingMsg::WorkspaceFileDiskMetaUpdated {
+                            private,
+                            project_id,
+                            rel_path,
+                            mtime_nanos,
+                            content_hash,
+                            image: Some(image),
+                        }
+                    }
+                    Err(error) => CodingMsg::WorkspaceImageNotRead {
+                        project_id,
+                        rel_path,
+                        error,
+                    },
+                };
+                dispatch_ctx.dispatch(read.into());
+            }
+        });
+    }
+
     fn sync_workspace_files(
         &self,
         store: Store<WorkbenchStore>,
         active_project_id: &str,
         root: Option<PathBuf>,
     ) {
-        Self::sync_open_files_project_tabs(store, active_project_id);
+        self.sync_open_files_project_tabs(store, active_project_id);
 
         let needs_root_sync = store.tools().files().workspace_tree().with(|snap| {
             snap.project_id != active_project_id || !snap.dir_children.contains_key("")

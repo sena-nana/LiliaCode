@@ -1733,7 +1733,7 @@ impl LiliaDesktopApp {
         self.sync_remote(store)?;
         self.sync_git_passive(store)?;
         let workspace_id = active_workspace_id(store);
-        Self::sync_open_files_project_tabs(store, &workspace_id);
+        self.sync_open_files_project_tabs(store, &workspace_id);
         if workspace_switched {
             let next_tree = self
                 .active_workspace_root(store)?
@@ -2439,7 +2439,7 @@ impl LiliaDesktopApp {
         )?;
         self.sync_browser_viewport(window_id, None);
         if workspace_switched {
-            Self::sync_open_files_project_tabs(store, &active_workspace_id(store));
+            self.sync_open_files_project_tabs(store, &active_workspace_id(store));
             self.sync_skills_from_report(store);
             self.sync_workspace_tree_for_project(window_id, None, true)?;
             let _ = self.refresh_diff_with_ctx(window_id, cx, None);
