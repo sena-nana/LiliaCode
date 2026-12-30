@@ -4,6 +4,7 @@ use nana_ui::runtime::{DocumentId, LayoutViewport};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, gpu_probe};
 
+use crate::pictures::{Image, Picture};
 use crate::store::WorkbenchStore;
 use crate::view::mount_workbench_view;
 
@@ -1981,11 +1982,11 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     let sample_png_str = sample_png_path.to_string_lossy().into_owned();
     let m9_host_textures = nana_ui::HostTextureRegistry::new();
     let m9_gpu_renderers = snapshots.default_gpu_renderers();
-    let m9_browser_slot = String::from("lilia.browser.preview.m9");
+    let m9_picture = Picture::new(&m9_host_textures, [snap_w, snap_h]);
     snapshots
         .upload_rgba8_texture(
             &m9_host_textures,
-            m9_browser_slot.clone(),
+            m9_picture.slot(),
             snap_w,
             snap_h,
             nana_ui::HostTextureRgba8Format::SrgbStraight,
@@ -2003,8 +2004,13 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     browser_store.tools.browser.active_browser_tab_key = String::from("proj-1:task-1:tab-1");
     browser_store.tools.browser.browser_page_excerpt =
         String::from("Example Documentation — Native CDP Browser Session");
-    browser_store.tools.browser.browser_viewport_slot = m9_browser_slot;
-    browser_store.tools.browser.browser_viewport_size = Some([snap_w, snap_h]);
+    browser_store.tools.browser.browser_viewport = Some(crate::store::BrowserView {
+        picture: m9_picture,
+        image: Image {
+            size: [snap_w, snap_h],
+            rgba: snap_rgba.into(),
+        },
+    });
     browser_store.tools.browser.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-1:task-1:tab-1"),
         project_id: String::from("proj-1"),
@@ -3470,10 +3476,9 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             }
         }
         let browser_png_path = workspace.path().join(".lilia-browser-live.png");
-        let png_bytes = super::write_sample_png(&browser_png_path, bw, bh, &browser_rgba);
+        super::write_sample_png(&browser_png_path, bw, bh, &browser_rgba);
         let artifact_str = browser_png_path.to_string_lossy().into_owned();
         let tab_key = String::from("proj-1:task-1:tab-1");
-        let slot = crate::app::browser_texture_slot_for_tab(&tab_key);
 
         let program = host.program_mut();
         let window = program
@@ -3542,12 +3547,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                     tab_key,
                     artifact_path: artifact_str,
                     page_version: 1,
-                    modified_nanos: 1,
-                    len: png_bytes.len() as u64,
-                    slot,
-                    width: bw,
-                    height: bh,
-                    rgba: browser_rgba,
+                    image: Some(Image {
+                        size: [bw, bh],
+                        rgba: browser_rgba.into(),
+                    }),
                 }
                 .into(),
             )
@@ -3556,8 +3559,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     settle_host(&mut host, 12);
     let (size_11b, pixels_11b, _) = capture_step(&mut host, &out_dir, "11b-inspector-browser.png");
     assert!(
-        !host
-            .program()
+        host.program()
             .state
             .inner
             .window_session(WindowId::PRIMARY)
@@ -3565,9 +3567,9 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .store
             .tools()
             .browser()
-            .browser_viewport_slot()
+            .browser_viewport()
             .get_untracked()
-            .is_empty(),
+            .is_some(),
         "Browser viewport HostTexture slot must be populated"
     );
     host.validate_accessibility(WindowId::PRIMARY)
@@ -4244,11 +4246,11 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
     super::write_sample_png(&sample_png_path, snap_w, snap_h, &snap_rgba);
     let stage3_host_textures = nana_ui::HostTextureRegistry::new();
     let stage3_gpu_renderers = snapshots.default_gpu_renderers();
-    let stage3_browser_slot = String::from("lilia.browser.preview.stage3");
+    let stage3_picture = Picture::new(&stage3_host_textures, [snap_w, snap_h]);
     snapshots
         .upload_rgba8_texture(
             &stage3_host_textures,
-            stage3_browser_slot.clone(),
+            stage3_picture.slot(),
             snap_w,
             snap_h,
             nana_ui::HostTextureRgba8Format::SrgbStraight,
@@ -4270,8 +4272,13 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
     browser_store.tools.browser.browser_address_input = String::from("https://example.org/docs");
     browser_store.tools.browser.active_browser_tab_key = String::from("proj-demo:task-demo:tab-1");
     browser_store.tools.browser.browser_page_excerpt = String::from("示例页面正文摘录");
-    browser_store.tools.browser.browser_viewport_slot = stage3_browser_slot;
-    browser_store.tools.browser.browser_viewport_size = Some([snap_w, snap_h]);
+    browser_store.tools.browser.browser_viewport = Some(crate::store::BrowserView {
+        picture: stage3_picture,
+        image: Image {
+            size: [snap_w, snap_h],
+            rgba: snap_rgba.into(),
+        },
+    });
     browser_store.tools.browser.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-demo:task-demo:tab-1"),
         project_id: String::from("proj-demo"),
@@ -5551,4 +5558,27 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
         theme_frames[0], theme_frames[1],
         "open sidebar context menu Dark vs Light snapshots must differ"
     );
+}
+
+#[test]
+fn the_texture_of_a_picture_goes_with_the_last_one_that_shows_it() {
+    assert!(gpu_probe().available);
+    let snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let textures = nana_ui::HostTextureRegistry::new();
+    let shown = Picture::new(&textures, [1, 1]);
+    snapshots
+        .upload_rgba8_texture(
+            &textures,
+            shown.slot(),
+            1,
+            1,
+            nana_ui::HostTextureRgba8Format::SrgbStraight,
+            &[255; 4],
+        )
+        .expect("upload");
+    let also_shown = shown.clone();
+    drop(shown);
+    assert_eq!(textures.len(), 1);
+    drop(also_shown);
+    assert!(textures.is_empty());
 }

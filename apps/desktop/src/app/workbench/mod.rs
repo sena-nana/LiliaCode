@@ -53,6 +53,7 @@ use crate::messages::{
     ConversationSelectionPayload, DesktopMessage, PendingConfirmAction, ShellMsg,
     TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
+use crate::pictures::Image;
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationModes,
     ConversationOverlaysStoreStoreFields, ConversationRow, ConversationStoreStoreFields, FileDrag,
@@ -1956,7 +1957,7 @@ impl LiliaDesktopApp {
                 store
                     .conversation()
                     .composer()
-                    .composer_attachment_slots()
+                    .composer_attachment_thumbnails()
                     .set(BTreeMap::new());
             }
 
@@ -2674,17 +2675,16 @@ impl LiliaDesktopApp {
         if streams.len() != prev_len {
             store.conversation().live().live_streams().set(streams);
         }
-        let timeline_texts: Vec<String> = store
-            .conversation()
-            .timeline()
-            .timeline_entries()
+        let entries = store.conversation().timeline().timeline_entries();
+        let mut texts: Vec<String> = entries
             .get_untracked()
             .into_iter()
-            .filter_map(|e| e.markdown.contains("![").then_some(e.markdown))
+            .map(|entry| entry.markdown)
             .collect();
-        if !timeline_texts.is_empty() {
-            self.schedule_inline_markdown_images(window_id, context, &timeline_texts);
-        }
+        let shown = store.shell().active_conversation_id().get_untracked();
+        let streams = store.conversation().live().live_streams().get_untracked();
+        texts.extend(streams.get(&shown).map(|live| live.reply_text.clone()));
+        self.schedule_inline_markdown_images(window_id, context, &texts, true);
         let attachments = store
             .conversation()
             .composer()

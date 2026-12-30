@@ -4,6 +4,7 @@ use std::sync::Arc;
 use nana_ui::runtime::view::{Store, StorePath};
 
 use super::ToolsStoreStoreFields;
+use crate::pictures::Picture;
 use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields};
 
 pub const WORKSPACE_SEARCH_PAGE_SIZE: usize = 50;
@@ -30,8 +31,7 @@ pub struct OpenFileTab {
     pub is_image: bool,
     /// Its text never goes along with a message.
     pub private: bool,
-    pub image_slot: String,
-    pub image_size: Option<[u32; 2]>,
+    pub image: Option<Picture>,
     pub disk_mtime_nanos: u128,
     pub disk_hash: u64,
     pub conflict_detected: bool,
@@ -165,8 +165,7 @@ pub struct FilesStore {
     pub pending_close_dirty_tab: String,
     pub pending_close_panel_confirm: bool,
     pub selected_file_is_image: bool,
-    pub selected_file_image_slot: String,
-    pub selected_file_image_size: Option<[u32; 2]>,
+    pub selected_file_image: Option<Picture>,
     pub selected_file_disk_conflict: bool,
     pub workspace_search_case_sensitive: bool,
     pub workspace_search_use_regex: bool,
@@ -224,8 +223,7 @@ impl FilesStore {
             pending_close_dirty_tab: String::new(),
             pending_close_panel_confirm: false,
             selected_file_is_image: false,
-            selected_file_image_slot: String::new(),
-            selected_file_image_size: None,
+            selected_file_image: None,
             selected_file_disk_conflict: false,
             workspace_search_case_sensitive: false,
             workspace_search_use_regex: false,

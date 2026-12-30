@@ -30,6 +30,7 @@ use crate::messages::{
     ProjectPageMsg, SettingsMsg, ShellMsg, SubagentApprovalChoice, TerminalBrowserMsg,
     WorkplaceMsg,
 };
+use crate::pictures::Image;
 use crate::store::{
     AutomationsStoreStoreFields, BrowserStoreStoreFields, ComposerStoreStoreFields,
     ConversationStoreStoreFields, FilesStoreStoreFields, GitStoreStoreFields,
@@ -1304,16 +1305,15 @@ fn a_browser_goes_on_in_the_window_that_shows_it() {
 
     let frame = TerminalBrowserMsg::BrowserScreencastFrameDecoded {
         tab_key: "a:b:c".into(),
-        seq: 1,
-        slot: "picture".into(),
-        width: 1,
-        height: 1,
-        rgba: vec![0; 4],
+        image: Image {
+            size: [1, 1],
+            rgba: vec![0; 4].into(),
+        },
     };
     windows.dispatch(MAIN, frame);
     windows.running.turn();
     windows.running.turn();
-    assert_eq!(browser.browser_viewport_slot().get_untracked(), "picture");
+    assert!(browser.browser_viewport().get_untracked().is_some());
 }
 
 #[test]
@@ -1508,4 +1508,41 @@ fn a_window_closes_with_the_outputs_of_a_task_open() {
             });
         windows.close(window);
     }
+}
+
+#[test]
+fn each_conversation_shows_the_picture_of_its_own_project() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    for (root, width) in [(&windows.main_root, 2), (&windows.other_root, 3)] {
+        let pixels = vec![200; width as usize * 4];
+        super::write_sample_png(&root.join("pic.png"), width, 1, &pixels);
+    }
+    windows.adapter.set_script(|_| text("![图](pic.png)"));
+    let width = |running: &Running, window| {
+        let timeline = running.store(window).conversation().timeline();
+        let images = timeline.inline_markdown_images().get_untracked();
+        let picture = images.get("pic.png")?.picture.clone()?;
+        Some(picture.size()[0])
+    };
+    for (window, expected) in [(MAIN, 2), (other, 3)] {
+        windows.submit(window, "画图");
+        windows
+            .running
+            .turn_until("the picture is shown", |running| {
+                width(running, window).is_some()
+            });
+        assert_eq!(width(&windows.running, window), Some(expected));
+    }
+    windows.turn_until_idle();
+    assert_eq!(width(&windows.running, MAIN), Some(2));
+
+    let there = windows.other_conversation.clone();
+    windows.show(MAIN, &there);
+    windows
+        .running
+        .turn_until("the picture is shown", |running| {
+            width(running, MAIN).is_some()
+        });
+    assert_eq!(width(&windows.running, MAIN), Some(3));
 }

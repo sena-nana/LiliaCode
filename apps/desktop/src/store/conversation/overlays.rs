@@ -2,6 +2,7 @@ use lilia_harness::RestoreAnyway;
 use nana_ui::runtime::view::Store;
 
 use super::{AnswerReplacement, CheckpointPreview};
+use crate::pictures::Picture;
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ConversationOverlaysStore {
@@ -18,8 +19,7 @@ pub struct ConversationOverlaysStore {
     pub answer_replacement: Option<AnswerReplacement>,
     pub markdown_lightbox_open: bool,
     pub markdown_lightbox_title: String,
-    pub markdown_lightbox_slot: String,
-    pub markdown_lightbox_size: Option<(u32, u32)>,
+    pub markdown_lightbox_picture: Option<Picture>,
     pub markdown_lightbox_mermaid: String,
     pub artifact_preview_open: bool,
     pub artifact_preview_title: String,
@@ -41,8 +41,7 @@ impl ConversationOverlaysStore {
             answer_replacement: None,
             markdown_lightbox_open: false,
             markdown_lightbox_title: String::new(),
-            markdown_lightbox_slot: String::new(),
-            markdown_lightbox_size: None,
+            markdown_lightbox_picture: None,
             markdown_lightbox_mermaid: String::new(),
             artifact_preview_open: false,
             artifact_preview_title: String::new(),

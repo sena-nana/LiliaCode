@@ -432,17 +432,13 @@ impl LiliaDesktopApp {
                     }
                 }
             });
-            let mut slots = store
+            let thumbnails = store
                 .conversation()
                 .composer()
-                .composer_attachment_slots()
-                .get_untracked();
-            slots.remove(attachment_id);
-            store
-                .conversation()
-                .composer()
-                .composer_attachment_slots()
-                .set(slots);
+                .composer_attachment_thumbnails();
+            thumbnails.update(|thumbnails| {
+                thumbnails.retain(|path, _| attachments.iter().any(|a| a.stored_path == *path));
+            });
             self.set_active_draft_attachments(window_id, cx, attachments);
             self.persist_drafts_sync();
             cx.flush_reactive()?;

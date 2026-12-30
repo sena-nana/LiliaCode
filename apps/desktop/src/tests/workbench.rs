@@ -8,6 +8,7 @@ use nana_ui_platform::WindowId;
 
 use crate::actions::{ACTION_MODE_CODE, ACTION_NEW_CONVERSATION, build_action_registry};
 use crate::app::LiliaDesktopApp;
+use crate::pictures::Image;
 use crate::store::{
     BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationOverlaysStoreStoreFields,
     ConversationStoreStoreFields, FilesStoreStoreFields, GitStoreStoreFields,
@@ -1144,14 +1145,6 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
         },
     });
     assert_eq!(sample_row.safe_url, "https://example.test/app");
-    let snap_path = home.path().join("browser-sample.png");
-    let png_bytes = super::write_sample_png(&snap_path, 2, 2, &[255u8; 16]);
-    let decoded =
-        crate::app::decode_browser_png_bytes(&png_bytes).expect("decode valid browser png");
-    assert_eq!(decoded.0, 2);
-    assert_eq!(decoded.1, 2);
-    assert_eq!(decoded.2.len(), 16);
-    assert!(crate::app::decode_browser_png_bytes(b"not-a-png").is_err());
 
     let host_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {
         id: 42,
@@ -6028,7 +6021,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
         .expect("mount");
 
     let snap_path = home.path().join("preview.png");
-    let png_bytes = super::write_sample_png(&snap_path, 4, 4, &[128u8; 64]);
+    super::write_sample_png(&snap_path, 4, 4, &[128u8; 64]);
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -6069,12 +6062,10 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
             tab_key: String::from("tab-1"),
             artifact_path: snap_path.to_string_lossy().into_owned(),
             page_version: 1,
-            modified_nanos: 1,
-            len: png_bytes.len() as u64,
-            slot: String::from("lilia.browser.preview.tab-1"),
-            width: 4,
-            height: 4,
-            rgba: vec![128u8; 64],
+            image: Some(Image {
+                size: [4, 4],
+                rgba: vec![128u8; 4 * 4 * 4].into(),
+            }),
         }
         .into(),
     )
@@ -6086,17 +6077,9 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
             .store
             .tools()
             .browser()
-            .browser_viewport_slot()
-            .get_untracked(),
-        "lilia.browser.preview.tab-1"
-    );
-    assert_eq!(
-        session
-            .store
-            .tools()
-            .browser()
-            .browser_viewport_size()
-            .get_untracked(),
+            .browser_viewport()
+            .get_untracked()
+            .map(|shown| shown.picture.size()),
         Some([4, 4])
     );
 
@@ -8543,7 +8526,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
         .expect("mount");
 
     let snap_path = home.path().join("surface.png");
-    let png_bytes = super::write_sample_png(&snap_path, 8, 4, &[200u8; 128]);
+    super::write_sample_png(&snap_path, 8, 4, &[200u8; 128]);
     app.select_tab(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -8594,12 +8577,10 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
             tab_key: String::from("proj-1:task-1:tab-1"),
             artifact_path: snap_path.to_string_lossy().into_owned(),
             page_version: 1,
-            modified_nanos: 1,
-            len: png_bytes.len() as u64,
-            slot: String::from("lilia.browser.surface.tab-1"),
-            width: 8,
-            height: 4,
-            rgba: vec![200u8; 128],
+            image: Some(Image {
+                size: [8, 4],
+                rgba: vec![200u8; 8 * 4 * 4].into(),
+            }),
         }),
     )
     .expect("decode browser snapshot");
@@ -8613,8 +8594,9 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
                 .store
                 .tools()
                 .browser()
-                .browser_viewport_size()
-                .get_untracked(),
+                .browser_viewport()
+                .get_untracked()
+                .map(|shown| shown.picture.size()),
             Some([8, 4])
         );
         assert!(
@@ -8929,7 +8911,7 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
 }
 
 #[test]
-fn decode_image_rgba8_bytes_supports_png_jpeg_webp_and_gif() {
+fn png_jpeg_webp_and_gif_are_decoded() {
     use image::{ImageFormat, Rgba, RgbaImage};
     use std::io::Cursor;
 
@@ -8955,10 +8937,11 @@ fn decode_image_rgba8_bytes_supports_png_jpeg_webp_and_gif() {
         write_img
             .write_to(&mut Cursor::new(&mut buf), fmt)
             .expect("encode test image");
-        let (w, h, rgba) =
-            crate::app::turn::decode_image_rgba8_bytes(&buf).expect("decode test image");
-        assert_eq!((w, h), (2, 2));
-        assert_eq!(rgba.len(), 2 * 2 * 4);
+        let image = Image::decode(&buf, None).expect("decode test image");
+        assert_eq!(image.size, [2, 2]);
+        assert_eq!(image.rgba.len(), 2 * 2 * 4);
+        let small = Image::decode(&buf, Some(1)).expect("decode a thumbnail");
+        assert_eq!(small.size, [1, 1]);
     }
 }
 

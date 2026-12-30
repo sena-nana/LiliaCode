@@ -1,11 +1,10 @@
 mod browser;
 mod terminal;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::UNIX_EPOCH;
 
 use lilia_harness::{
     BrowserHostDecision, BrowserHostRequestKind, BrowserMouseButton, BrowserOperation,
@@ -16,13 +15,13 @@ use lilia_harness::{
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{AppContext, Entity, OverlayHost};
-use nana_ui::{HostTextureRegistry, HostTextureRgba8Format};
 use nana_ui_platform::WindowId;
 
-use crate::messages::{BrowserPicture, CodingMsg, DesktopMessage, TerminalBrowserMsg};
+use crate::messages::{CodingMsg, DesktopMessage, TerminalBrowserMsg};
+use crate::pictures::Image;
 use crate::store::{
     BrowserConsoleRow, BrowserHostRequestRow, BrowserNetworkRow, BrowserStoreStoreFields,
-    BrowserTabRow, PtyTabRow, ShellStoreStoreFields, TerminalStoreStoreFields,
+    BrowserTabRow, BrowserView, PtyTabRow, ShellStoreStoreFields, TerminalStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     apply_grid_delta_to_snapshot, browser_host_request_rows_from_requests,
     browser_tab_rows_from_states, extract_terminal_links, is_dock_pane_open_untracked,
@@ -31,13 +30,10 @@ use crate::store::{
 use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp};
 
-pub(in crate::app) use browser::CachedBrowserTexture;
-use browser::DecodedScreencastFrame;
+pub(in crate::app) use browser::BrowserImage;
 pub(crate) use browser::PendingBrowserSurfaceInput;
 #[cfg(test)]
-pub(crate) use browser::{
-    browser_texture_slot_for_tab, decode_browser_png_bytes, push_coalesced_browser_surface_input,
-};
+pub(crate) use browser::push_coalesced_browser_surface_input;
 pub(in crate::app) use terminal::pty_tab_rows_from_sessions;
 
 impl LiliaDesktopApp {
@@ -252,56 +248,22 @@ impl LiliaDesktopApp {
                 tab_key,
                 artifact_path,
                 page_version,
-                modified_nanos,
-                len,
-                slot,
-                width,
-                height,
-                rgba,
-            } => self.handle_browser_snapshot_decoded(
-                window_id,
-                cx,
-                tab_key,
-                artifact_path,
-                page_version,
-                modified_nanos,
-                len,
-                slot,
-                width,
-                height,
-                rgba,
-            ),
-            TerminalBrowserMsg::BrowserSnapshotDecodeFailed {
-                tab_key,
-                artifact_path,
-                page_version,
+                image,
             } => {
-                self.media
-                    .browser_pending_decodes
-                    .remove(&(tab_key, artifact_path, page_version));
-                Ok(())
+                let snapshot = (tab_key.clone(), artifact_path.clone(), page_version);
+                self.media.browser_pending_decodes.remove(&snapshot);
+                let Some(image) = image else {
+                    return Ok(());
+                };
+                self.keep_browser_image(&tab_key, Some((artifact_path, page_version)), image);
+                self.browser_picture_changed(window_id, cx, tab_key)
             }
-            TerminalBrowserMsg::BrowserScreencastFrameDecoded {
-                tab_key,
-                seq,
-                slot,
-                width,
-                height,
-                rgba,
-            } => self.handle_browser_screencast_frame_decoded(
-                window_id,
-                cx,
-                DecodedScreencastFrame {
-                    tab_key,
-                    _seq: seq,
-                    slot,
-                    width,
-                    height,
-                    rgba,
-                },
-            ),
-            TerminalBrowserMsg::BrowserPictureChanged(picture) => {
-                self.show_browser_picture(window_id, cx, picture)
+            TerminalBrowserMsg::BrowserScreencastFrameDecoded { tab_key, image } => {
+                self.keep_browser_image(&tab_key, None, image);
+                self.browser_picture_changed(window_id, cx, tab_key)
+            }
+            TerminalBrowserMsg::BrowserPictureChanged(tab_key) => {
+                self.show_browser_picture(window_id, cx, &tab_key)
             }
             TerminalBrowserMsg::BrowserEvaluateConsole(expr) => {
                 self.browser_evaluate_console(window_id, cx, context, expr)

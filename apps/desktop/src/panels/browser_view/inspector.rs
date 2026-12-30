@@ -108,8 +108,7 @@ pub(super) fn build_active_details_section(store: Store<WorkbenchStore>) -> impl
                             .map(|tab| tab.targets)
                             .unwrap_or_default();
                         let excerpt = tools.browser().browser_page_excerpt().get();
-                        let has_snapshot =
-                            !tools.browser().browser_viewport_slot().get().is_empty();
+                        let has_snapshot = tools.browser().browser_viewport().get().is_some();
                         (subtab, targets, excerpt, has_snapshot)
                     }
                 },

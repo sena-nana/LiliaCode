@@ -3,8 +3,11 @@ use lilia_harness::{CheckpointRestoreResult, RestoreAnyway, RestoreChoice};
 use super::undos::named_paths;
 use super::*;
 use crate::messages::RestoreFailure;
-use crate::store::{CheckpointPreview, WorkbenchStore, is_about};
+use crate::pictures::Image;
+use crate::store::{CheckpointPreview, InlineImage, WorkbenchStore, is_about};
 use nana_ui::runtime::view::Store;
+
+const THUMBNAIL_SIDE: u32 = 240;
 
 /// Why nothing was restored.
 pub(crate) const OUTDATED: &str = "有文件在你选择之后又有了改动，还没有还原任何文件";
@@ -473,241 +476,147 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return;
         };
-        let store = session.store;
-        let mut slots = store
-            .conversation()
-            .composer()
-            .composer_attachment_slots()
-            .get_untracked();
-        let mut to_decode = Vec::new();
-        for row in rows {
-            if !row.is_image || row.stored_path.trim().is_empty() {
-                continue;
-            }
-            let cache_key = format!("att::{}", row.stored_path);
-            if let Some(entry) = self.media.uploaded_image_slots.get(&cache_key) {
-                slots.insert(row.stored_path.clone(), entry.clone());
-                continue;
-            }
-            if !self.media.pending_image_decodes.contains(&cache_key) {
-                self.media.pending_image_decodes.insert(cache_key);
-                to_decode.push(row.stored_path.clone());
-            }
-        }
-        store
-            .conversation()
-            .composer()
-            .composer_attachment_slots()
-            .set(slots);
-        if to_decode.is_empty() {
-            return;
-        }
         let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) else {
-            for path in to_decode {
-                self.media
-                    .pending_image_decodes
-                    .remove(&format!("att::{path}"));
-            }
             return;
         };
+        let composer = session.store.conversation().composer();
+        let shown = composer.composer_attachment_thumbnails().get_untracked();
+        let missing: Vec<String> = rows
+            .iter()
+            .filter(|row| row.is_image && !row.stored_path.trim().is_empty())
+            .map(|row| row.stored_path.clone())
+            .filter(|path| !shown.contains_key(path))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        composer
+            .composer_attachment_thumbnails()
+            .update(|shown| shown.extend(missing.iter().map(|path| (path.clone(), None))));
         std::thread::spawn(move || {
-            let mut decoded = Vec::new();
-            for path in to_decode {
-                if let Ok(bytes) = std::fs::read(&path)
-                    && let Ok((w, h, rgba)) = decode_image_thumbnail_rgba8(&bytes, 240)
-                {
-                    decoded.push((path, w, h, rgba));
-                } else {
-                    decoded.push((path, 0, 0, Vec::new()));
-                }
-            }
-            dispatch_ctx.dispatch(ConversationMsg::AttachmentThumbnailsDecoded(decoded).into());
+            let decoded = missing.into_iter().map(|path| {
+                let image = read_image(Path::new(&path), Some(THUMBNAIL_SIDE));
+                (path, image)
+            });
+            let decoded = ConversationMsg::AttachmentThumbnailsDecoded(decoded.collect());
+            dispatch_ctx.dispatch(decoded.into());
         });
     }
 
     pub(in crate::app) fn handle_attachment_thumbnails_decoded(
         &mut self,
-        _window_id: WindowId,
+        window_id: WindowId,
         cx: &mut AppContext,
-        items: Vec<(String, u32, u32, Vec<u8>)>,
+        items: Vec<(String, Option<Image>)>,
     ) -> Result<(), DesktopError> {
-        let mut updated = Vec::new();
-        for (path, width, height, rgba) in items {
-            let cache_key = format!("att::{path}");
-            self.media.pending_image_decodes.remove(&cache_key);
-            if width == 0 || height == 0 || rgba.is_empty() {
-                continue;
-            }
-            let seq = self
-                .next_markdown_texture_seq
-                .fetch_add(1, Ordering::Relaxed);
-            let slot = format!("attachment-thumb-{seq}");
-            let _ = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
-            let entry = (slot, width, height);
-            self.media
-                .uploaded_image_slots
-                .insert(cache_key, entry.clone());
-            updated.push((path, entry));
-        }
-        if !updated.is_empty() {
-            for session in self.windows.values() {
-                let store = session.store;
-                let attachments = store
-                    .conversation()
-                    .composer()
-                    .composer_attachments()
-                    .get_untracked();
-                let mut slots = store
-                    .conversation()
-                    .composer()
-                    .composer_attachment_slots()
-                    .get_untracked();
-                let mut changed = false;
-                for (path, entry) in &updated {
-                    if attachments.iter().any(|a| &a.stored_path == path)
-                        && slots.get(path) != Some(entry)
-                    {
-                        slots.insert(path.clone(), entry.clone());
-                        changed = true;
-                    }
-                }
-                if changed {
-                    store
-                        .conversation()
-                        .composer()
-                        .composer_attachment_slots()
-                        .set(slots);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let composer = session.store.conversation().composer();
+        composer.composer_attachment_thumbnails().update(|shown| {
+            for (path, image) in items {
+                let Some(thumbnail) = shown.get_mut(&path) else {
+                    continue;
+                };
+                match image {
+                    Some(image) => *thumbnail = Some(self.media.picture(window_id, &image)),
+                    None => drop(shown.remove(&path)),
                 }
             }
-            cx.flush_reactive()?;
-        }
-        Ok(())
+        });
+        Ok(cx.flush_reactive()?)
     }
 
+    /// `is_all`: no other text of the conversation shows a picture.
     pub(in crate::app) fn schedule_inline_markdown_images(
         &mut self,
         window_id: WindowId,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         markdown_texts: &[String],
+        is_all: bool,
     ) {
         let Some(session) = self.windows.get(&window_id) else {
             return;
         };
         let store = session.store;
-        let mut resolved_map = store
-            .conversation()
-            .timeline()
-            .inline_markdown_images()
-            .get_untracked();
-        let mut seen_sources = std::collections::HashSet::new();
-        let mut jobs: Vec<(String, std::path::PathBuf)> = Vec::new();
-
-        for text in markdown_texts {
-            if !text.contains("![") {
-                continue;
-            }
-            let md = NativeMarkdown::parse(text);
-            for img in md.images() {
-                let src = img.source.trim().to_owned();
-                if src.is_empty() || !seen_sources.insert(src.clone()) {
-                    continue;
-                }
-                let lower = src.to_ascii_lowercase();
-                if lower.starts_with("http://")
-                    || lower.starts_with("https://")
-                    || lower.starts_with("data:")
+        let images = store.conversation().timeline().inline_markdown_images();
+        let before = images.get_untracked();
+        let mut shown = if is_all {
+            BTreeMap::new()
+        } else {
+            before.clone()
+        };
+        let mut missing = Vec::new();
+        for text in markdown_texts.iter().filter(|text| text.contains("![")) {
+            for image in NativeMarkdown::parse(text).images() {
+                let source = image.source.trim();
+                let lower = source.to_ascii_lowercase();
+                if source.is_empty()
+                    || ["http://", "https://", "data:"]
+                        .iter()
+                        .any(|scheme| lower.starts_with(scheme))
                 {
                     continue;
                 }
-                let cache_key = format!("md::{src}");
-                if let Some(entry) = self.media.uploaded_image_slots.get(&cache_key) {
-                    resolved_map.entry(src).or_insert_with(|| entry.clone());
+                let Some(path) = self.resolve_local_image_path(store, source) else {
+                    continue;
+                };
+                let is_at = |image: &&InlineImage| image.path == path;
+                if shown.get(source).filter(is_at).is_some() {
                     continue;
                 }
-                if self.media.pending_image_decodes.contains(&cache_key) {
-                    continue;
-                }
-                if let Some(path) = self.resolve_local_image_path(store, &src) {
-                    self.media.pending_image_decodes.insert(cache_key);
-                    jobs.push((src, path));
-                }
+                let image = before.get(source).filter(is_at).cloned();
+                let image = image.unwrap_or_else(|| {
+                    missing.push((source.to_owned(), path.clone()));
+                    InlineImage {
+                        path,
+                        picture: None,
+                    }
+                });
+                shown.insert(source.to_owned(), image);
             }
-        }
-        store
-            .conversation()
-            .timeline()
-            .inline_markdown_images()
-            .set(resolved_map);
-        if jobs.is_empty() {
-            return;
         }
         let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) else {
-            for (src, _) in jobs {
-                self.media
-                    .pending_image_decodes
-                    .remove(&format!("md::{src}"));
-            }
             return;
         };
+        if shown != before {
+            images.set(shown);
+        }
+        if missing.is_empty() {
+            return;
+        }
         std::thread::spawn(move || {
-            let mut decoded = Vec::new();
-            for (src, path) in jobs {
-                if let Ok(bytes) = std::fs::read(&path)
-                    && let Ok((w, h, rgba)) = decode_image_rgba8_bytes(&bytes)
-                {
-                    decoded.push((src, w, h, rgba));
-                } else {
-                    decoded.push((src, 0, 0, Vec::new()));
-                }
-            }
-            dispatch_ctx.dispatch(ConversationMsg::InlineImagesDecoded(decoded).into());
+            let decoded = missing.into_iter().map(|(source, path)| {
+                let image = read_image(&path, None);
+                (source, path, image)
+            });
+            let decoded = ConversationMsg::InlineImagesDecoded(decoded.collect());
+            dispatch_ctx.dispatch(decoded.into());
         });
     }
 
     pub(in crate::app) fn handle_inline_images_decoded(
         &mut self,
-        _window_id: WindowId,
+        window_id: WindowId,
         cx: &mut AppContext,
-        items: Vec<(String, u32, u32, Vec<u8>)>,
+        items: Vec<(String, PathBuf, Option<Image>)>,
     ) -> Result<(), DesktopError> {
-        let mut updated = Vec::new();
-        for (source, width, height, rgba) in items {
-            let cache_key = format!("md::{source}");
-            self.media.pending_image_decodes.remove(&cache_key);
-            if width == 0 || height == 0 || rgba.is_empty() {
-                continue;
-            }
-            let seq = self
-                .next_markdown_texture_seq
-                .fetch_add(1, Ordering::Relaxed);
-            let slot = format!("inline-md-image-{seq}");
-            let _ = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
-            let entry = (slot, width, height);
-            self.media
-                .uploaded_image_slots
-                .insert(cache_key, entry.clone());
-            updated.push((source, entry));
-        }
-        if !updated.is_empty() {
-            for session in self.windows.values() {
-                let store = session.store;
-                let mut map = store
-                    .conversation()
-                    .timeline()
-                    .inline_markdown_images()
-                    .get_untracked();
-                for (source, entry) in &updated {
-                    map.insert(source.clone(), entry.clone());
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let timeline = session.store.conversation().timeline();
+        timeline.inline_markdown_images().update(|shown| {
+            for (source, path, image) in items {
+                let Some(inline) = shown.get_mut(&source).filter(|it| it.path == path) else {
+                    continue;
+                };
+                match image {
+                    Some(image) => inline.picture = Some(self.media.picture(window_id, &image)),
+                    None => drop(shown.remove(&source)),
                 }
-                store
-                    .conversation()
-                    .timeline()
-                    .inline_markdown_images()
-                    .set(map);
             }
-            cx.flush_reactive()?;
-        }
-        Ok(())
+        });
+        Ok(cx.flush_reactive()?)
     }
 
     pub(in crate::app) fn export_conversation_markdown(
@@ -916,26 +825,9 @@ pub(crate) fn refresh_search_matches(
     timeline.search_active_index().set(at.unwrap_or(0));
 }
 
-pub(crate) fn decode_image_rgba8_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let img =
-        image::load_from_memory(bytes).map_err(|err| format!("decode image failed: {err}"))?;
-    let rgba = img.to_rgba8();
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
-}
-
-pub(super) fn decode_image_thumbnail_rgba8(
-    bytes: &[u8],
-    max_side: u32,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let img =
-        image::load_from_memory(bytes).map_err(|err| format!("decode image failed: {err}"))?;
-    let thumb = if img.width() > max_side || img.height() > max_side {
-        img.thumbnail(max_side, max_side)
-    } else {
-        img
-    };
-    let rgba = thumb.to_rgba8();
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+fn read_image(path: &Path, max_side: Option<u32>) -> Option<Image> {
+    let bytes = std::fs::read(path).ok()?;
+    Image::decode(&bytes, max_side).ok()
 }
 
 pub(super) fn preview_conversation_checkpoint_via_harness(

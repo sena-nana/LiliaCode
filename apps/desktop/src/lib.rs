@@ -1,3 +1,6 @@
+// The store holds textures, and wgpu nests its types deeply.
+#![recursion_limit = "256"]
+
 pub mod actions;
 #[cfg(debug_assertions)]
 pub mod agent_debug;
@@ -6,6 +9,7 @@ pub mod clipboard;
 pub mod composer;
 pub mod messages;
 pub mod panels;
+pub mod pictures;
 pub mod plugin_results;
 pub mod store;
 pub mod target_ids;

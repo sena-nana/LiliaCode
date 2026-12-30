@@ -35,7 +35,7 @@ pub(super) fn build_active_viewport_section(store: Store<WorkbenchStore>) -> imp
                 }),
                 widget(Stack::spacer()),
                 when(
-                    move || !tools.browser().browser_viewport_slot().get().is_empty(),
+                    move || tools.browser().browser_viewport().get().is_some(),
                     move || {
                         widget(
                             Stack::row(0.0)
@@ -176,18 +176,22 @@ pub(super) fn build_active_viewport_section(store: Store<WorkbenchStore>) -> imp
 
             let last_synced_vp = Arc::new(AtomicU64::new(0));
             let interactive_surface_block = when(
-                move || !tools.browser().browser_viewport_slot().get().is_empty(),
+                move || tools.browser().browser_viewport().get().is_some(),
                 move || {
                     let vp_tracker = Arc::clone(&last_synced_vp);
+                    let picture = move || {
+                        let shown = tools.browser().browser_viewport().get();
+                        shown.map(|shown| shown.picture)
+                    };
                     let surface_view = bind_target(
                         host_surface(move || {
-                            TextureSlotName::from(tools.browser().browser_viewport_slot().get())
+                            TextureSlotName::from(picture().as_ref().map_or("", Picture::slot))
                         })
                         .fit(ContentFit::Contain)
                         .interactive(true)
                         .capture_wheel(true)
                         .accepts_text_input(true)
-                        .texture_size(move || tools.browser().browser_viewport_size().get())
+                        .texture_size(move || picture().map(|picture| picture.size()))
                         .accessibility_role(AccessibilityRole::Region)
                         .label(Some(Arc::from("交互式网页视口")))
                         .width(LengthSpec::Fill)

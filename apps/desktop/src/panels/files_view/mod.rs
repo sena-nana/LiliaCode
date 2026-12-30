@@ -37,6 +37,7 @@ use crate::panels::{
     PANEL_INSET_X, centered_empty_slot, compact_single_line_segmented, horizontal_scroll_strip,
     needs_project, panel_toolbar, surface_item_card,
 };
+use crate::pictures::Picture;
 use crate::store::{
     CodeHints, FilesStoreStoreFields, LspDiagnosticRow, LspDiagnosticRowStoreFields,
     LspLocationRowStoreFields, OpenFileTabStoreFields, ShellStoreStoreFields,

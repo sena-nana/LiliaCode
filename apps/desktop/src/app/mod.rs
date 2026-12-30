@@ -54,6 +54,7 @@ use crate::messages::{
     AutomationMsg, CodingMsg, DesktopMessage, PendingConfirmAction, ProjectPageMsg, SettingsMsg,
     ShellMsg, TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
+use crate::pictures::{Image, Picture};
 use crate::plugin_results::PluginLayouts;
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
@@ -67,8 +68,7 @@ use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_to
 
 #[cfg(test)]
 pub(crate) use terminal_browser::{
-    PendingBrowserSurfaceInput, browser_texture_slot_for_tab, decode_browser_png_bytes,
-    push_coalesced_browser_surface_input,
+    PendingBrowserSurfaceInput, push_coalesced_browser_surface_input,
 };
 #[cfg(test)]
 pub(crate) use turn::build_ask_user_answers;
@@ -422,15 +422,26 @@ pub(in crate::app) struct StreamingAndTimersState {
 pub(in crate::app) struct MediaAndBrowserRuntimeState {
     pub(super) host_textures: HashMap<WindowId, nana_ui::HostTextureRegistry>,
     pub(super) gpu_context: Option<nana_ui::GpuContext>,
-    pub(super) uploaded_image_slots: HashMap<String, (String, u32, u32)>,
-    pub(super) pending_image_decodes: HashSet<String>,
-    pub(super) browser_texture_cache: Vec<terminal_browser::CachedBrowserTexture>,
+    /// What each browser tab showed last, the latest at the end.
+    pub(super) browser_images: Vec<terminal_browser::BrowserImage>,
     pub(super) browser_pending_decodes: HashSet<(String, String, u64)>,
     pub(super) browser_surface_in_flight: bool,
     pub(super) browser_surface_pending: VecDeque<(
         lilia_harness::BrowserScope,
         terminal_browser::PendingBrowserSurfaceInput,
     )>,
+}
+
+impl MediaAndBrowserRuntimeState {
+    /// Without a GPU, as in tests, nothing is drawn on it.
+    pub(super) fn picture(&self, window: WindowId, image: &Image) -> Picture {
+        let textures = self.host_textures.get(&window).cloned();
+        let picture = Picture::new(&textures.unwrap_or_default(), image.size);
+        if let Some(gpu) = &self.gpu_context {
+            picture.draw(gpu, image);
+        }
+        picture
+    }
 }
 
 pub struct LiliaDesktopApp {
@@ -441,7 +452,6 @@ pub struct LiliaDesktopApp {
     next_window_seq: AtomicU64,
     next_browser_tab_seq: AtomicU64,
     next_selection_req_seq: AtomicU64,
-    next_markdown_texture_seq: AtomicU64,
     undoing: turn::UndoingConversations,
     pending_window_initial_selection: HashMap<WindowId, (String, String)>,
     dedicated_conversation_windows: HashMap<String, WindowId>,
@@ -605,7 +615,6 @@ impl LiliaDesktopApp {
             next_window_seq: AtomicU64::new(1),
             next_browser_tab_seq: AtomicU64::new(1),
             next_selection_req_seq: AtomicU64::new(1),
-            next_markdown_texture_seq: AtomicU64::new(1),
             undoing: Default::default(),
             pending_window_initial_selection: HashMap::new(),
             dedicated_conversation_windows: HashMap::new(),
@@ -675,9 +684,7 @@ impl LiliaDesktopApp {
             media: MediaAndBrowserRuntimeState {
                 host_textures: HashMap::new(),
                 gpu_context: None,
-                uploaded_image_slots: HashMap::new(),
-                pending_image_decodes: HashSet::new(),
-                browser_texture_cache: Vec::new(),
+                browser_images: Vec::new(),
                 browser_pending_decodes: HashSet::new(),
                 browser_surface_in_flight: false,
                 browser_surface_pending: VecDeque::new(),
@@ -1026,14 +1033,14 @@ impl LiliaDesktopApp {
             if !store
                 .conversation()
                 .composer()
-                .composer_attachment_slots()
+                .composer_attachment_thumbnails()
                 .get_untracked()
                 .is_empty()
             {
                 store
                     .conversation()
                     .composer()
-                    .composer_attachment_slots()
+                    .composer_attachment_thumbnails()
                     .set(std::collections::BTreeMap::new());
             }
         }
@@ -2150,7 +2157,6 @@ impl ApplicationState for LiliaDesktopApp {
         self.dedicated_conversation_windows
             .retain(|_, win_id| *win_id != id);
         self.media.host_textures.remove(&id);
-        self.forget_browser_texture_window(id);
         #[cfg(debug_assertions)]
         self.fail_pending_frame_probes_for_window(id);
         if self.windows.is_empty() {
@@ -2223,8 +2229,6 @@ impl ApplicationState for LiliaDesktopApp {
             .host_textures
             .insert(window_id, window.textures.clone());
         self.media.gpu_context = Some(context.gpu().clone());
-        let textures = window.textures.clone();
-        self.upload_cached_browser_textures_to(window_id, &textures);
         let document = window.document.document();
         self.mount_window_inner(window_id, window.document.context_mut(), document, true)?;
         if let Some(session) = self.windows.get_mut(&window_id) {

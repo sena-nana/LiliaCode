@@ -18,6 +18,7 @@ use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
+use crate::pictures::Image;
 use crate::plugin_results::PanelKey;
 use crate::store::{
     AwaitedMessage, ChangeView, ConversationRow, DiagramPart, MemoryOrigin, MemoryUse, MessageHits,
@@ -668,8 +669,9 @@ pub enum ConversationMsg {
         path: String,
         title: String,
     },
-    InlineImagesDecoded(Vec<(String, u32, u32, Vec<u8>)>),
-    AttachmentThumbnailsDecoded(Vec<(String, u32, u32, Vec<u8>)>),
+    /// What a message calls each, where it lies and what is in it, if it can be read.
+    InlineImagesDecoded(Vec<(String, PathBuf, Option<Image>)>),
+    AttachmentThumbnailsDecoded(Vec<(String, Option<Image>)>),
     ActivateMarkdownLink(String),
     OpenMarkdownImage {
         source: String,
@@ -680,9 +682,7 @@ pub enum ConversationMsg {
     },
     MarkdownImageLightboxReady {
         title: String,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
+        image: Image,
     },
     CloseMarkdownLightbox,
     MarkMarkdownLightboxClosed,
@@ -1255,10 +1255,7 @@ pub enum CodingMsg {
         rel_path: String,
         mtime_nanos: u128,
         content_hash: u64,
-        is_image: bool,
-        image_width: u32,
-        image_height: u32,
-        image_rgba: Vec<u8>,
+        image: Option<Image>,
     },
     WorkspaceFileDiskConflictDetected {
         project_id: String,
@@ -1278,14 +1275,6 @@ pub enum CodingMsg {
     SetFilesTreeFilter(String),
     ToggleFilesExpandedDir(String),
     SetFilesShowAllDiagnostics(bool),
-}
-
-/// Where the picture of a browser tab lies in the textures of every window.
-#[derive(Clone, Debug)]
-pub struct BrowserPicture {
-    pub tab_key: String,
-    pub slot: String,
-    pub size: [u32; 2],
 }
 
 #[derive(Debug)]
@@ -1380,27 +1369,13 @@ pub enum TerminalBrowserMsg {
         tab_key: String,
         artifact_path: String,
         page_version: u64,
-        modified_nanos: u128,
-        len: u64,
-        slot: String,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
+        image: Option<Image>,
     },
-    /// What a tab shows now, for the other windows that show the tab.
-    BrowserPictureChanged(BrowserPicture),
-    BrowserSnapshotDecodeFailed {
-        tab_key: String,
-        artifact_path: String,
-        page_version: u64,
-    },
+    /// For the other windows that show this tab.
+    BrowserPictureChanged(String),
     BrowserScreencastFrameDecoded {
         tab_key: String,
-        seq: u64,
-        slot: String,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
+        image: Image,
     },
     BrowserEvaluateConsole(String),
     BrowserConsoleEvaluated {
@@ -2254,8 +2229,6 @@ impl DesktopMessage {
             Self::Conversation(
                 ConversationMsg::TurnFinished { .. }
                     | ConversationMsg::CompactSessionCompleted { .. }
-                    | ConversationMsg::InlineImagesDecoded(_)
-                    | ConversationMsg::AttachmentThumbnailsDecoded(_)
             ) | Self::Shell(
                 ShellMsg::ApplyPendingCliPrompt(_)
                     | ShellMsg::ApplyLaunchRequest(_)
@@ -2279,7 +2252,6 @@ impl DesktopMessage {
                 | Self::TerminalBrowser(
                     TerminalBrowserMsg::BrowserScreencastFrameDecoded { .. }
                         | TerminalBrowserMsg::BrowserSnapshotDecoded { .. }
-                        | TerminalBrowserMsg::BrowserSnapshotDecodeFailed { .. }
                         | TerminalBrowserMsg::BrowserSurfaceInputFinished { .. }
                 )
         )

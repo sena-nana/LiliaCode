@@ -7,6 +7,8 @@ use lilia_harness::{
 use nana_ui::runtime::view::Store;
 use serde::{Deserialize, Serialize};
 
+use crate::pictures::Picture;
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct CustomProfileRow {
     pub name: String,
@@ -122,7 +124,8 @@ pub struct ComposerStore {
     pub custom_profiles: Vec<CustomProfileRow>,
     pub draft_prompt: String,
     pub composer_attachments: Vec<ComposerAttachmentRow>,
-    pub composer_attachment_slots: BTreeMap<String, (String, u32, u32)>,
+    /// By the path of the attachment. Empty while it is read.
+    pub composer_attachment_thumbnails: BTreeMap<String, Option<Picture>>,
     pub queued_prompts: Vec<QueuedPromptItem>,
     /// Files of the editor the user took off the next message, by conversation.
     pub skipped_editor_files: BTreeMap<String, BTreeSet<String>>,
@@ -152,7 +155,7 @@ impl ComposerStore {
             custom_profiles: Vec::new(),
             draft_prompt: String::new(),
             composer_attachments: Vec::new(),
-            composer_attachment_slots: BTreeMap::new(),
+            composer_attachment_thumbnails: BTreeMap::new(),
             queued_prompts: Vec::new(),
             skipped_editor_files: BTreeMap::new(),
             file_drag: None,

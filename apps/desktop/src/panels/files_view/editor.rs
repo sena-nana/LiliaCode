@@ -457,16 +457,15 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             );
             let content_body = if *is_image {
                 let image_view = when(
-                    move || !tools.files().selected_file_image_slot().get().is_empty(),
+                    move || tools.files().selected_file_image().get().is_some(),
                     move || {
+                        let picture = move || tools.files().selected_file_image().get();
                         bind_target(
                             host_surface(move || {
-                                TextureSlotName::from(
-                                    tools.files().selected_file_image_slot().get(),
-                                )
+                                TextureSlotName::from(picture().as_ref().map_or("", Picture::slot))
                             })
                             .fit(ContentFit::Contain)
-                            .texture_size(move || tools.files().selected_file_image_size().get())
+                            .texture_size(move || picture().map(|picture| picture.size()))
                             .accessibility_role(AccessibilityRole::Region)
                             .label(Some(Arc::from("工作区图片预览")))
                             .width(LengthSpec::Fill)
@@ -485,7 +484,12 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .min_width(LengthSpec::Px(0.0))
                 .value(move || {
-                    match tools.files().selected_file_image_size().get() {
+                    match tools
+                        .files()
+                        .selected_file_image()
+                        .get()
+                        .map(|it| it.size())
+                    {
                         Some([w, h]) => format!("图片尺寸：{w} × {h} 像素"),
                         None => String::from("正在解码图片..."),
                     }

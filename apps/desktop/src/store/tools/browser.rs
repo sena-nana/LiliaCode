@@ -3,6 +3,8 @@ use lilia_harness::{
 };
 use nana_ui::runtime::view::Store;
 
+use crate::pictures::{Image, Picture};
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct BrowserConsoleRow {
     pub level: String,
@@ -159,6 +161,14 @@ pub fn browser_host_request_rows_from_requests(
         .collect()
 }
 
+/// What the window shows of a browser tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserView {
+    pub picture: Picture,
+    /// What is drawn on it.
+    pub image: Image,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct BrowserStore {
     pub browser_available: bool,
@@ -169,8 +179,7 @@ pub struct BrowserStore {
     pub browser_address_input: String,
     pub active_browser_tab_key: String,
     pub browser_page_excerpt: String,
-    pub browser_viewport_slot: String,
-    pub browser_viewport_size: Option<[u32; 2]>,
+    pub browser_viewport: Option<BrowserView>,
     pub browser_image_preview_open: bool,
     pub browser_click_target: String,
     pub browser_type_target: String,
@@ -194,8 +203,7 @@ impl BrowserStore {
             browser_address_input: String::from("https://"),
             active_browser_tab_key: String::new(),
             browser_page_excerpt: String::new(),
-            browser_viewport_slot: String::new(),
-            browser_viewport_size: None,
+            browser_viewport: None,
             browser_image_preview_open: false,
             browser_click_target: String::new(),
             browser_type_target: String::new(),

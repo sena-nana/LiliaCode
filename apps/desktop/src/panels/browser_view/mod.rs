@@ -33,6 +33,7 @@ use crate::panels::{
     PANEL_INSET_X, centered_empty_slot, compact_single_line_segmented, horizontal_scroll_strip,
     panel_toolbar, reason_when, surface_item_card,
 };
+use crate::pictures::Picture;
 use crate::store::{
     BrowserConsoleRowStoreFields, BrowserHostRequestRowStoreFields, BrowserNetworkRowStoreFields,
     BrowserStoreStoreFields, BrowserTabRowStoreFields, ShellStoreStoreFields,

@@ -293,80 +293,44 @@ impl LiliaDesktopApp {
         trimmed.to_owned()
     }
 
-    pub(in crate::app) fn upload_cached_browser_textures_to(
+    /// `snapshot`: the artifact and the page version, unless it is a frame of what goes on there.
+    pub(super) fn keep_browser_image(
         &mut self,
-        window_id: WindowId,
-        textures: &HostTextureRegistry,
+        tab_key: &str,
+        snapshot: Option<(String, u64)>,
+        image: Image,
     ) {
-        let Some(gpu) = self.media.gpu_context.as_ref() else {
-            return;
-        };
-        for entry in &mut self.media.browser_texture_cache {
-            if textures
-                .upload_rgba8(
-                    gpu,
-                    entry.slot.as_str(),
-                    entry.width,
-                    entry.height,
-                    HostTextureRgba8Format::SrgbStraight,
-                    &entry.rgba,
-                )
-                .is_ok()
-            {
-                entry.uploaded_windows.insert(window_id);
-            }
+        let images = &mut self.media.browser_images;
+        let at = images.iter().position(|kept| kept.tab_key == tab_key);
+        let before = at.map(|at| images.remove(at));
+        let snapshot = snapshot.or_else(|| before?.snapshot);
+        images.push(BrowserImage {
+            tab_key: tab_key.to_owned(),
+            snapshot,
+            image,
+        });
+        if images.len() > MAX_BROWSER_IMAGES {
+            images.remove(0);
         }
     }
 
-    pub(in crate::app) fn forget_browser_texture_window(&mut self, window_id: WindowId) {
-        for entry in &mut self.media.browser_texture_cache {
-            entry.uploaded_windows.remove(&window_id);
-        }
-    }
-
-    pub(in crate::app) fn upload_rgba8_to_all_windows(
-        &self,
-        slot: &str,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> HashSet<WindowId> {
-        let mut uploaded = HashSet::new();
-        let Some(gpu) = self.media.gpu_context.as_ref() else {
-            return uploaded;
-        };
-        for (&window_id, textures) in &self.media.host_textures {
-            if textures
-                .upload_rgba8(
-                    gpu,
-                    slot,
-                    width,
-                    height,
-                    HostTextureRgba8Format::SrgbStraight,
-                    rgba,
-                )
-                .is_ok()
-            {
-                uploaded.insert(window_id);
-            }
-        }
-        uploaded
-    }
-
-    pub(super) fn record_browser_texture_lru(&mut self, entry: CachedBrowserTexture) {
-        let slot = entry.slot.clone();
-        self.media
-            .browser_texture_cache
-            .retain(|existing| existing.tab_key != entry.tab_key);
-        self.media.browser_texture_cache.push(entry);
-        while self.media.browser_texture_cache.len() > MAX_BROWSER_TEXTURE_CACHE {
-            let evicted = self.media.browser_texture_cache.remove(0);
-            if evicted.slot != slot {
-                for textures in self.media.host_textures.values() {
-                    textures.remove(evicted.slot.as_str());
+    fn draw_browser_image(&self, window_id: WindowId, store: Store<WorkbenchStore>, image: &Image) {
+        let viewport = store.tools().browser().browser_viewport();
+        let picture = match viewport.get_untracked() {
+            Some(shown) if shown.image == *image => return,
+            // Frames follow each other quickly, so they use the texture again.
+            Some(shown) if shown.picture.size() == image.size => {
+                if let Some(gpu) = &self.media.gpu_context {
+                    shown.picture.draw(gpu, image);
                 }
+                shown.picture
             }
-        }
+            _ => self.media.picture(window_id, image),
+        };
+        viewport.set(Some(BrowserView {
+            picture,
+            image: image.clone(),
+        }));
     }
 
     pub(in crate::app) fn sync_browser_viewport(
@@ -414,111 +378,41 @@ impl LiliaDesktopApp {
                     .set(tab.safe_url.clone());
             }
             let artifact = tab.screenshot_artifact.trim().to_owned();
+            let snapshot = Some((artifact.clone(), tab.page_version));
+            let images = &mut self.media.browser_images;
+            let kept = images
+                .iter()
+                .position(|kept| kept.tab_key == tab.key && kept.snapshot == snapshot);
             if artifact.is_empty() {
-                store
-                    .tools()
-                    .browser()
-                    .browser_viewport_slot()
-                    .set(String::new());
-                store.tools().browser().browser_viewport_size().set(None);
-            } else if let Some(pos) = self.media.browser_texture_cache.iter().position(|entry| {
-                entry.tab_key == tab.key
-                    && entry.artifact_path == artifact
-                    && entry.page_version == tab.page_version
-            }) {
-                let mut entry = self.media.browser_texture_cache.remove(pos);
-                let slot = entry.slot.clone();
-                let dims = [entry.width, entry.height];
-                if let Some(gpu) = self.media.gpu_context.as_ref() {
-                    for (&win_id, textures) in &self.media.host_textures {
-                        if !entry.uploaded_windows.contains(&win_id)
-                            && textures
-                                .upload_rgba8(
-                                    gpu,
-                                    &slot,
-                                    dims[0],
-                                    dims[1],
-                                    HostTextureRgba8Format::SrgbStraight,
-                                    &entry.rgba,
-                                )
-                                .is_ok()
-                        {
-                            entry.uploaded_windows.insert(win_id);
-                        }
-                    }
-                }
-                self.media.browser_texture_cache.push(entry);
-                store.tools().browser().browser_viewport_slot().set(slot);
-                store
-                    .tools()
-                    .browser()
-                    .browser_viewport_size()
-                    .set(Some(dims));
+                store.tools().browser().browser_viewport().set(None);
+            } else if let Some(at) = kept {
+                let kept = images.remove(at);
+                let image = kept.image.clone();
+                images.push(kept);
+                self.draw_browser_image(window_id, store, &image);
             } else if let Some(ctx) = self.dispatch_context_for(window_id, None) {
                 let decode_key = (tab.key.clone(), artifact.clone(), tab.page_version);
                 if self.media.browser_pending_decodes.insert(decode_key) {
                     let tab_key = tab.key.clone();
                     let page_version = tab.page_version;
-                    let slot = browser_texture_slot_for_tab(&tab_key);
                     std::thread::spawn(move || {
-                        if let Some((modified_nanos, len, width, height, rgba)) =
-                            read_and_decode_browser_png(Path::new(&artifact))
-                        {
-                            ctx.dispatch(
-                                TerminalBrowserMsg::BrowserSnapshotDecoded {
-                                    tab_key,
-                                    artifact_path: artifact,
-                                    page_version,
-                                    modified_nanos,
-                                    len,
-                                    slot,
-                                    width,
-                                    height,
-                                    rgba,
-                                }
-                                .into(),
-                            );
-                        } else {
-                            ctx.dispatch(
-                                TerminalBrowserMsg::BrowserSnapshotDecodeFailed {
-                                    tab_key,
-                                    artifact_path: artifact,
-                                    page_version,
-                                }
-                                .into(),
-                            );
-                        }
+                        let image = read_browser_image(Path::new(&artifact));
+                        ctx.dispatch(
+                            TerminalBrowserMsg::BrowserSnapshotDecoded {
+                                tab_key,
+                                artifact_path: artifact,
+                                page_version,
+                                image,
+                            }
+                            .into(),
+                        );
                     });
                 }
-            } else if let Some((_modified_nanos, _len, width, height, rgba)) =
-                read_and_decode_browser_png(Path::new(&artifact))
-            {
-                let slot = browser_texture_slot_for_tab(&tab.key);
-                let uploaded_windows =
-                    self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
-                self.record_browser_texture_lru(CachedBrowserTexture {
-                    tab_key: tab.key.clone(),
-                    artifact_path: artifact,
-                    page_version: tab.page_version,
-                    slot: slot.clone(),
-                    width,
-                    height,
-                    rgba: Arc::from(rgba),
-                    uploaded_windows,
-                });
-                store.tools().browser().browser_viewport_slot().set(slot);
-                store
-                    .tools()
-                    .browser()
-                    .browser_viewport_size()
-                    .set(Some([width, height]));
+            } else if let Some(image) = read_browser_image(Path::new(&artifact)) {
+                self.draw_browser_image(window_id, store, &image);
+                self.keep_browser_image(&tab.key, snapshot, image);
             } else {
-                store
-                    .tools()
-                    .browser()
-                    .browser_viewport_slot()
-                    .set(String::new());
-                store.tools().browser().browser_viewport_size().set(None);
+                store.tools().browser().browser_viewport().set(None);
             }
             if let (Ok(pid), Ok(tid)) = (
                 ProjectId::new(&tab.project_id),
@@ -542,12 +436,7 @@ impl LiliaDesktopApp {
                 .browser()
                 .browser_page_excerpt()
                 .set(String::new());
-            store
-                .tools()
-                .browser()
-                .browser_viewport_slot()
-                .set(String::new());
-            store.tools().browser().browser_viewport_size().set(None);
+            store.tools().browser().browser_viewport().set(None);
             store
                 .tools()
                 .browser()
@@ -561,105 +450,39 @@ impl LiliaDesktopApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::app) fn handle_browser_snapshot_decoded(
+    /// Shows it in this window and in the others that show the tab.
+    pub(super) fn browser_picture_changed(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         tab_key: String,
-        artifact_path: String,
-        page_version: u64,
-        _modified_nanos: u128,
-        _len: u64,
-        slot: String,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    ) -> Result<(), DesktopError> {
-        self.media.browser_pending_decodes.remove(&(
-            tab_key.clone(),
-            artifact_path.clone(),
-            page_version,
-        ));
-        let uploaded_windows = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
-        self.record_browser_texture_lru(CachedBrowserTexture {
-            tab_key: tab_key.clone(),
-            artifact_path,
-            page_version,
-            slot: slot.clone(),
-            width,
-            height,
-            rgba: Arc::from(rgba),
-            uploaded_windows,
-        });
-        self.browser_picture_changed(
-            window_id,
-            cx,
-            BrowserPicture {
-                tab_key,
-                slot,
-                size: [width, height],
-            },
-        )
-    }
-
-    /// Shows it in this window and in the others that show the tab.
-    fn browser_picture_changed(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        picture: BrowserPicture,
     ) -> Result<(), DesktopError> {
         self.tell_other_windows(window_id, || {
-            TerminalBrowserMsg::BrowserPictureChanged(picture.clone()).into()
+            TerminalBrowserMsg::BrowserPictureChanged(tab_key.clone()).into()
         });
-        self.show_browser_picture(window_id, cx, picture)
+        self.show_browser_picture(window_id, cx, &tab_key)
     }
 
-    pub(in crate::app) fn show_browser_picture(
+    pub(super) fn show_browser_picture(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        picture: BrowserPicture,
+        tab_key: &str,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        let browser = store.tools().browser();
-        if browser.active_browser_tab_key().get_untracked() == picture.tab_key {
-            browser.browser_viewport_slot().set(picture.slot);
-            browser.browser_viewport_size().set(Some(picture.size));
+        let active = store.tools().browser().active_browser_tab_key();
+        let mut images = self.media.browser_images.iter();
+        if active.get_untracked() == tab_key
+            && let Some(kept) = images.find(|kept| kept.tab_key == tab_key)
+        {
+            self.draw_browser_image(window_id, store, &kept.image);
             self.sync_browser_logs_for_active_tab(store);
             cx.flush_reactive()?;
         }
         Ok(())
-    }
-
-    pub(in crate::app) fn handle_browser_screencast_frame_decoded(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        frame: DecodedScreencastFrame,
-    ) -> Result<(), DesktopError> {
-        let DecodedScreencastFrame {
-            tab_key,
-            _seq: _,
-            slot,
-            width,
-            height,
-            rgba,
-        } = frame;
-        let _ = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
-        self.browser_picture_changed(
-            window_id,
-            cx,
-            BrowserPicture {
-                tab_key,
-                slot,
-                size: [width, height],
-            },
-        )
     }
 
     pub fn open_browser_image_preview(
@@ -674,9 +497,9 @@ impl LiliaDesktopApp {
             .store
             .tools()
             .browser()
-            .browser_viewport_slot()
+            .browser_viewport()
             .get_untracked()
-            .is_empty()
+            .is_none()
         {
             return Ok(false);
         }
@@ -1655,7 +1478,6 @@ impl LiliaDesktopApp {
             return;
         }
         let turn_executor = self.harness_read().turn_executor();
-        let slot = browser_texture_slot_for_tab(&tab_key);
         let finish = move |tab_key: &str| {
             if let Ok(mut tabs) = captures.lock() {
                 tabs.remove(tab_key);
@@ -1664,19 +1486,12 @@ impl LiliaDesktopApp {
         std::thread::spawn(move || {
             let _ = turn_executor.browser_start_screencast(&scope);
             if let Ok(Some(frame)) = turn_executor.browser_take_latest_screencast_frame(&scope)
-                && let Ok((width, height, rgba)) = decode_browser_image_bytes(&frame.bytes)
+                && frame.bytes.len() as u64 <= MAX_SNAPSHOT_BYTES
+                && let Ok(image) = Image::decode(&frame.bytes, None)
             {
                 finish(&tab_key);
                 dispatch_ctx.dispatch(
-                    TerminalBrowserMsg::BrowserScreencastFrameDecoded {
-                        tab_key,
-                        seq: frame.seq,
-                        slot,
-                        width,
-                        height,
-                        rgba,
-                    }
-                    .into(),
+                    TerminalBrowserMsg::BrowserScreencastFrameDecoded { tab_key, image }.into(),
                 );
                 return;
             }
@@ -1825,8 +1640,7 @@ impl LiliaDesktopApp {
 }
 
 pub(super) const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
-pub(super) const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-pub(super) const MAX_BROWSER_TEXTURE_CACHE: usize = 8;
+const MAX_BROWSER_IMAGES: usize = 8;
 pub(super) const MAX_PENDING_BROWSER_SURFACE_INPUTS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1884,83 +1698,21 @@ pub(crate) fn push_coalesced_browser_surface_input(
     queue.push_back((scope, input));
 }
 
-#[derive(Clone, Debug)]
-pub(in crate::app) struct CachedBrowserTexture {
-    pub tab_key: String,
-    pub artifact_path: String,
-    pub page_version: u64,
-    pub slot: String,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Arc<[u8]>,
-    pub uploaded_windows: HashSet<WindowId>,
+/// What a browser tab showed last.
+pub(in crate::app) struct BrowserImage {
+    tab_key: String,
+    /// The artifact and the page version of the last snapshot.
+    snapshot: Option<(String, u64)>,
+    /// That snapshot or a later frame.
+    image: Image,
 }
 
-pub(crate) fn browser_texture_slot_for_tab(tab_key: &str) -> String {
-    let mut sanitized = String::with_capacity(tab_key.len());
-    for ch in tab_key.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-            sanitized.push(ch);
-        } else {
-            sanitized.push('_');
-        }
-    }
-    if sanitized.is_empty() {
-        sanitized.push_str("default");
-    }
-    format!("lilia.browser.tab.{sanitized}")
-}
-
-pub(crate) fn decode_browser_png_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if bytes.len() < PNG_SIGNATURE.len() || !bytes.starts_with(PNG_SIGNATURE) {
-        return Err(String::from("invalid PNG signature"));
-    }
-    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
-        return Err(String::from("PNG exceeds max snapshot size"));
-    }
-    let decoded = nana_ui::window_icon_from_png(bytes)?;
-    Ok((decoded.width, decoded.height, decoded.rgba))
-}
-
-pub(crate) fn decode_browser_image_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if bytes.is_empty() || bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
-        return Err(String::from("invalid or oversized browser image frame"));
-    }
-    let img = image::load_from_memory(bytes)
-        .map_err(|err| format!("failed to decode browser image frame: {err}"))?;
-    let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 {
-        return Err(String::from("browser image frame has zero dimensions"));
-    }
-    Ok((width, height, rgba.into_raw()))
-}
-
-pub(crate) fn read_and_decode_browser_png(path: &Path) -> Option<(u128, u64, u32, u32, Vec<u8>)> {
+fn read_browser_image(path: &Path) -> Option<Image> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 || meta.len() > MAX_SNAPSHOT_BYTES
-    {
+    if !meta.is_file() || meta.len() > MAX_SNAPSHOT_BYTES {
         return None;
     }
-    let modified_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let len = meta.len();
-    let bytes = std::fs::read(path).ok()?;
-    let (width, height, rgba) = decode_browser_png_bytes(&bytes).ok()?;
-    Some((modified_nanos, len, width, height, rgba))
-}
-
-pub(in crate::app) struct DecodedScreencastFrame {
-    pub(in crate::app) tab_key: String,
-    pub(in crate::app) _seq: u64,
-    pub(in crate::app) slot: String,
-    pub(in crate::app) width: u32,
-    pub(in crate::app) height: u32,
-    pub(in crate::app) rgba: Vec<u8>,
+    Image::decode(&std::fs::read(path).ok()?, None).ok()
 }
 
 pub(super) fn redact_url_or_raw(url: &str) -> String {

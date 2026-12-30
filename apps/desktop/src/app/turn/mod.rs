@@ -51,7 +51,7 @@ use super::workplace::prepare_directory;
 use super::{ApprovalResolution, DesktopError, EditedMessage, LiliaDesktopApp, SubmittedDraft};
 
 pub(crate) use checkpoints_and_media::{
-    OUTDATED, decode_image_rgba8_bytes, refresh_search_matches, search_matches_for_entries,
+    OUTDATED, refresh_search_matches, search_matches_for_entries,
 };
 #[cfg(test)]
 pub(crate) use checkpoints_and_media::{
@@ -691,13 +691,8 @@ impl LiliaDesktopApp {
             ConversationMsg::OpenMarkdownImage { source, alt } => {
                 self.open_markdown_image_lightbox(window_id, cx, context, &source, &alt)
             }
-            ConversationMsg::MarkdownImageLightboxReady {
-                title,
-                width,
-                height,
-                rgba,
-            } => {
-                self.finish_open_markdown_image_lightbox(window_id, cx, title, width, height, &rgba)
+            ConversationMsg::MarkdownImageLightboxReady { title, image } => {
+                self.finish_open_markdown_image_lightbox(window_id, cx, title, &image)
             }
             ConversationMsg::OpenMarkdownDiagram { source } => {
                 self.open_markdown_diagram_lightbox(window_id, cx, &source)

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use nana_ui::runtime::view::Store;
 
 use crate::messages::ConversationCheckpointInfo;
+use crate::pictures::Picture;
 use crate::timeline::TimelineEntryRow;
 
 /// A message found by a search, to be opened.
@@ -13,12 +15,21 @@ pub struct AwaitedMessage {
     pub query: String,
 }
 
+/// A picture in the messages of a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineImage {
+    pub path: PathBuf,
+    /// Empty while it is read.
+    pub picture: Option<Picture>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct TimelineStore {
     pub timeline_entries: Vec<TimelineEntryRow>,
     pub checkpoints: Vec<ConversationCheckpointInfo>,
     pub timeline_event_count: usize,
-    pub inline_markdown_images: BTreeMap<String, (String, u32, u32)>,
+    /// By how the messages name them.
+    pub inline_markdown_images: BTreeMap<String, InlineImage>,
     pub search_open: bool,
     pub search_query: String,
     pub search_match_ids: Vec<String>,

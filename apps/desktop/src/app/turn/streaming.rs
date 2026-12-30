@@ -1738,7 +1738,7 @@ impl LiliaDesktopApp {
         if changed {
             store.conversation().live().live_streams().set(streams);
             if !image_texts.is_empty() {
-                self.schedule_inline_markdown_images(window_id, None, &image_texts);
+                self.schedule_inline_markdown_images(window_id, None, &image_texts, false);
             }
             cx.flush_reactive()?;
         }

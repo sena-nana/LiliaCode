@@ -11,11 +11,11 @@ use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
 use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
-use super::turn::decode_image_rgba8_bytes;
 use super::workbench::hide_all_dock_panes_in_store;
 use super::{DesktopError, LiliaDesktopApp};
 use crate::composer::{append_mention, path_within};
 use crate::messages::{ConversationMsg, DesktopMessage, OutputsMsg};
+use crate::pictures::Image;
 use crate::store::{
     Answer, ComposerStoreStoreFields, ConversationStoreStoreFields, OutputAct,
     OutputsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
@@ -164,15 +164,10 @@ impl LiliaDesktopApp {
         let work = Task::new(window_id, key, Policy::ReplacePrevious, move |_| {
             let image = std::fs::read(&location)
                 .ok()
-                .and_then(|bytes| decode_image_rgba8_bytes(&bytes).ok());
+                .and_then(|bytes| Image::decode(&bytes, None).ok());
             match image {
-                Some((width, height, rgba)) => {
-                    TaskOutcome::done(ConversationMsg::MarkdownImageLightboxReady {
-                        title,
-                        width,
-                        height,
-                        rgba,
-                    })
+                Some(image) => {
+                    TaskOutcome::done(ConversationMsg::MarkdownImageLightboxReady { title, image })
                 }
                 // The list then says so if it was cleaned up.
                 None => {

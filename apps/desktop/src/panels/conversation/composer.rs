@@ -1373,22 +1373,23 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
                                 is_image
                                     .then(|| {
                                         conv.composer()
-                                            .composer_attachment_slots()
+                                            .composer_attachment_thumbnails()
                                             .get()
-                                            .get(&thumb_path)
-                                            .cloned()
+                                            .remove(&thumb_path)
+                                            .flatten()
                                     })
                                     .flatten()
                             },
-                            move |slot_opt| {
-                                if let Some((slot, w, h)) = slot_opt {
+                            move |thumbnail| {
+                                if let Some(picture) = thumbnail {
+                                    let [width, height] = picture.size();
                                     let click_path = preview_path.clone();
                                     let click_title = preview_title.clone();
                                     widget(
-                                        Thumbnail::new(slot.clone())
+                                        Thumbnail::new(picture.slot())
                                             .size(ControlSize::Small)
                                             .fit(ContentFit::Cover)
-                                            .intrinsic_size(*w, *h)
+                                            .intrinsic_size(width, height)
                                             .label(preview_title.clone())
                                             .pickable(),
                                     )

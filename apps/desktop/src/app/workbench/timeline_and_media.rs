@@ -407,17 +407,10 @@ impl LiliaDesktopApp {
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
                 if let Ok(bytes) = std::fs::read(&path)
-                    && let Ok((width, height, rgba)) =
-                        crate::app::turn::decode_image_rgba8_bytes(&bytes)
+                    && let Ok(image) = Image::decode(&bytes, None)
                 {
                     dispatch_ctx.dispatch(
-                        ConversationMsg::MarkdownImageLightboxReady {
-                            title,
-                            width,
-                            height,
-                            rgba,
-                        }
-                        .into(),
+                        ConversationMsg::MarkdownImageLightboxReady { title, image }.into(),
                     );
                 }
             });
@@ -434,7 +427,7 @@ impl LiliaDesktopApp {
             self.sync_window_toast(window_id, cx)?;
             return Ok(());
         };
-        let Ok((width, height, rgba)) = crate::app::turn::decode_image_rgba8_bytes(&bytes) else {
+        let Ok(image) = Image::decode(&bytes, None) else {
             self.show_toast(
                 store,
                 "info",
@@ -444,7 +437,7 @@ impl LiliaDesktopApp {
             self.sync_window_toast(window_id, cx)?;
             return Ok(());
         };
-        self.finish_open_markdown_image_lightbox(window_id, cx, title, width, height, &rgba)
+        self.finish_open_markdown_image_lightbox(window_id, cx, title, &image)
     }
 
     pub(in crate::app) fn finish_open_markdown_image_lightbox(
@@ -452,16 +445,8 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         title: String,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
+        image: &Image,
     ) -> Result<(), DesktopError> {
-        let seq = self
-            .next_markdown_texture_seq
-            .fetch_add(1, Ordering::Relaxed);
-        let slot = format!("markdown-image-{seq}");
-        let _ = self.upload_rgba8_to_all_windows(&slot, width, height, rgba);
-
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -474,13 +459,8 @@ impl LiliaDesktopApp {
         store
             .conversation()
             .overlays()
-            .markdown_lightbox_slot()
-            .set(slot);
-        store
-            .conversation()
-            .overlays()
-            .markdown_lightbox_size()
-            .set(Some((width, height)));
+            .markdown_lightbox_picture()
+            .set(Some(self.media.picture(window_id, image)));
         store
             .conversation()
             .overlays()
@@ -517,12 +497,7 @@ impl LiliaDesktopApp {
         store
             .conversation()
             .overlays()
-            .markdown_lightbox_slot()
-            .set(String::new());
-        store
-            .conversation()
-            .overlays()
-            .markdown_lightbox_size()
+            .markdown_lightbox_picture()
             .set(None);
         store
             .conversation()
@@ -596,13 +571,9 @@ impl LiliaDesktopApp {
                 .markdown_lightbox_mermaid()
                 .set(String::new());
         }
-        if !conv
-            .overlays()
-            .markdown_lightbox_slot()
-            .get_untracked()
-            .is_empty()
-        {
-            conv.overlays().markdown_lightbox_slot().set(String::new());
+        let picture = conv.overlays().markdown_lightbox_picture();
+        if picture.get_untracked().is_some() {
+            picture.set(None);
         }
         cx.flush_reactive()?;
         Ok(())

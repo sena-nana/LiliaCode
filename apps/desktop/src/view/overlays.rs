@@ -9,6 +9,7 @@ use nana_ui::runtime::{
 };
 
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg};
+use crate::pictures::Picture;
 use crate::store::{
     BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
     SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
@@ -122,6 +123,13 @@ pub(super) fn build_command_palette(palette_ref: EntityRef<CommandPalette>) -> i
     )
 }
 
+fn show_picture(viewer: &mut ImageViewer, picture: Option<&Picture>) {
+    viewer.content = picture.map_or(ImageViewerContent::None, |picture| {
+        ImageViewerContent::host_texture(picture.slot())
+    });
+    viewer.intrinsic_size = picture.map(|picture| picture.size().into());
+}
+
 pub(super) fn build_browser_image_viewer(
     store: Store<WorkbenchStore>,
     image_viewer_ref: EntityRef<ImageViewer>,
@@ -131,20 +139,15 @@ pub(super) fn build_browser_image_viewer(
         widget(ImageViewer::new(ImageViewerContent::None).close_label("关闭预览"))
             .entity_ref(image_viewer_ref)
             .bind(move |viewer| {
-                let slot = tools_store.browser().browser_viewport_slot().get();
-                let size = tools_store.browser().browser_viewport_size().get();
+                let shown = tools_store.browser().browser_viewport().get();
+                let picture = shown.map(|shown| shown.picture);
                 let tabs = tools_store.browser().browser_tabs().get();
                 let active_key = tools_store.browser().active_browser_tab_key().get();
                 let active = tabs
                     .iter()
                     .find(|t| t.key == active_key)
                     .or_else(|| tabs.first());
-                viewer.content = if slot.is_empty() {
-                    ImageViewerContent::None
-                } else {
-                    ImageViewerContent::host_texture(slot.as_str())
-                };
-                viewer.intrinsic_size = size.map(|[w, h]| (w, h));
+                show_picture(viewer, picture.as_ref());
                 viewer.name = active.map(|t| {
                     Arc::from(if t.title.trim().is_empty() {
                         "网页截图"
@@ -179,15 +182,9 @@ pub(super) fn build_markdown_image_viewer(
         widget(ImageViewer::new(ImageViewerContent::None).close_label("关闭预览"))
             .entity_ref(markdown_image_viewer_ref)
             .bind(move |viewer| {
-                let slot = conv_store.overlays().markdown_lightbox_slot().get();
-                let size = conv_store.overlays().markdown_lightbox_size().get();
+                let picture = conv_store.overlays().markdown_lightbox_picture().get();
                 let title = conv_store.overlays().markdown_lightbox_title().get();
-                viewer.content = if slot.is_empty() {
-                    ImageViewerContent::None
-                } else {
-                    ImageViewerContent::host_texture(slot.as_str())
-                };
-                viewer.intrinsic_size = size;
+                show_picture(viewer, picture.as_ref());
                 viewer.name = Some(Arc::from(if title.trim().is_empty() {
                     "图片预览"
                 } else {

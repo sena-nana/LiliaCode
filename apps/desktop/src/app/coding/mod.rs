@@ -25,6 +25,7 @@ use nana_ui_platform::WindowId;
 use crate::messages::{
     CodingMsg, DesktopMessage, GitRefreshPayload, PendingConfirmAction, ShellMsg,
 };
+use crate::pictures::Image;
 use crate::store::{
     ChangesStoreStoreFields, DiffFileRow, FileOutlineRow, FilesStoreStoreFields,
     GitBranchDetailRow, GitConflictEntryRow, GitLogEntryRow, GitRemoteBranchRow, GitStashEntryRow,
@@ -650,8 +651,7 @@ impl LiliaDesktopApp {
                             is_image: false,
                             // Until the check that follows says otherwise.
                             private: true,
-                            image_slot: String::new(),
-                            image_size: None,
+                            image: None,
                             disk_mtime_nanos: mtime_nanos,
                             disk_hash: content_hash,
                             conflict_detected: false,
@@ -689,12 +689,7 @@ impl LiliaDesktopApp {
                         .set(String::new());
                     store.tools().files().lsp_completions().set(Vec::new());
                     store.tools().files().selected_file_is_image().set(false);
-                    store
-                        .tools()
-                        .files()
-                        .selected_file_image_slot()
-                        .set(String::new());
-                    store.tools().files().selected_file_image_size().set(None);
+                    store.tools().files().selected_file_image().set(None);
                     store
                         .tools()
                         .files()
@@ -1626,10 +1621,7 @@ impl LiliaDesktopApp {
                 rel_path,
                 mtime_nanos,
                 content_hash,
-                is_image,
-                image_width,
-                image_height,
-                image_rgba,
+                image,
             } => self.handle_workspace_file_disk_meta_updated(
                 window_id,
                 cx,
@@ -1638,10 +1630,7 @@ impl LiliaDesktopApp {
                 private,
                 mtime_nanos,
                 content_hash,
-                is_image,
-                image_width,
-                image_height,
-                image_rgba,
+                image,
             ),
             CodingMsg::WorkspaceFileDiskConflictDetected {
                 project_id,

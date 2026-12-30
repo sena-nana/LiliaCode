@@ -14,8 +14,8 @@ use nana_ui::theme::{
 
 use crate::panels::timeline_icon_disc;
 use crate::store::{
-    ConversationStoreStoreFields, MessageTextSize, ShellStoreStoreFields, TimelineStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields,
+    ConversationStoreStoreFields, InlineImage, MessageTextSize, ShellStoreStoreFields,
+    TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::timeline::{TimelineRole, TimelineTone, timeline_tone_title_role};
 
@@ -36,10 +36,13 @@ pub(crate) fn row_action(icon: Icon, label: &'static str) -> IconButton {
 
 pub(super) fn apply_inline_images_to_md(
     md: &mut NativeMarkdown,
-    images: &BTreeMap<String, (String, u32, u32)>,
+    images: &BTreeMap<String, InlineImage>,
 ) {
-    for (src, (slot, width, height)) in images {
-        let _ = md.resolve_image(src, slot.as_str(), *width, *height);
+    for (source, image) in images {
+        if let Some(picture) = &image.picture {
+            let [width, height] = picture.size();
+            md.resolve_image(source, picture.slot(), width, height);
+        }
     }
 }
 

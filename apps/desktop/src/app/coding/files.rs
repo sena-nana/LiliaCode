@@ -144,7 +144,8 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 if is_workspace_image_file(&trimmed) {
                     match read_workspace_image_payload(&root, &trimmed) {
-                        Ok((mtime_nanos, content_hash, width, height, rgba)) => {
+                        Ok((mtime_nanos, content_hash, image)) => {
+                            let [width, height] = image.size;
                             let label = format!("[图片预览 {width}×{height}]");
                             dispatch_ctx.dispatch(
                                 CodingMsg::WorkspaceFileLoaded {
@@ -165,10 +166,7 @@ impl LiliaDesktopApp {
                                     rel_path: trimmed,
                                     mtime_nanos,
                                     content_hash,
-                                    is_image: true,
-                                    image_width: width,
-                                    image_height: height,
-                                    image_rgba: rgba,
+                                    image: Some(image),
                                 }
                                 .into(),
                             );
@@ -215,10 +213,7 @@ impl LiliaDesktopApp {
                                 rel_path: trimmed,
                                 mtime_nanos,
                                 content_hash,
-                                is_image: false,
-                                image_width: 0,
-                                image_height: 0,
-                                image_rgba: Vec::new(),
+                                image: None,
                             }
                             .into(),
                         );
@@ -232,11 +227,9 @@ impl LiliaDesktopApp {
         }
 
         if is_workspace_image_file(&trimmed) {
-            let (mtime_nanos, content_hash, width, height, rgba) =
-                read_workspace_image_payload(&root, &trimmed)
-                    .map_err(|msg| DesktopError::Harness(HarnessError::Agent(msg)))?;
-            let slot = format!("workspace_img:{active_project}:{trimmed}:{content_hash}");
-            self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
+            let (mtime_nanos, content_hash, image) = read_workspace_image_payload(&root, &trimmed)
+                .map_err(|msg| DesktopError::Harness(HarnessError::Agent(msg)))?;
+            let [width, height] = image.size;
             let label = format!("[图片预览 {width}×{height}]");
             let tab = OpenFileTab {
                 path: trimmed.clone(),
@@ -247,8 +240,7 @@ impl LiliaDesktopApp {
                 dirty: false,
                 is_image: true,
                 private: is_private_file(&root, &trimmed),
-                image_slot: slot.clone(),
-                image_size: Some([width, height]),
+                image: Some(self.media.picture(window_id, &image)),
                 disk_mtime_nanos: mtime_nanos,
                 disk_hash: content_hash,
                 conflict_detected: false,
@@ -282,8 +274,7 @@ impl LiliaDesktopApp {
             readonly,
             dirty: false,
             is_image: false,
-            image_slot: String::new(),
-            image_size: None,
+            image: None,
             disk_mtime_nanos: mtime_nanos,
             disk_hash: content_hash,
             conflict_detected: false,
@@ -1673,13 +1664,8 @@ impl LiliaDesktopApp {
         store
             .tools()
             .files()
-            .selected_file_image_slot()
-            .set(tab.image_slot.clone());
-        store
-            .tools()
-            .files()
-            .selected_file_image_size()
-            .set(tab.image_size);
+            .selected_file_image()
+            .set(tab.image.clone());
         store
             .tools()
             .files()
@@ -1729,12 +1715,7 @@ impl LiliaDesktopApp {
         store.tools().files().selected_file_readonly().set(false);
         store.tools().files().selected_file_dirty().set(false);
         store.tools().files().selected_file_is_image().set(false);
-        store
-            .tools()
-            .files()
-            .selected_file_image_slot()
-            .set(String::new());
-        store.tools().files().selected_file_image_size().set(None);
+        store.tools().files().selected_file_image().set(None);
         store
             .tools()
             .files()
@@ -2204,10 +2185,7 @@ impl LiliaDesktopApp {
         private: bool,
         mtime_nanos: u128,
         content_hash: u64,
-        is_image: bool,
-        image_width: u32,
-        image_height: u32,
-        image_rgba: Vec<u8>,
+        image: Option<Image>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -2216,36 +2194,20 @@ impl LiliaDesktopApp {
         if active_workspace_id(store) != project_id {
             return Ok(());
         }
-        let image_slot = if is_image && !image_rgba.is_empty() {
-            let slot = format!("workspace_img:{project_id}:{rel_path}:{content_hash}");
-            self.upload_rgba8_to_all_windows(&slot, image_width, image_height, &image_rgba);
-            slot
-        } else {
-            String::new()
-        };
-        let image_size = is_image.then_some([image_width, image_height]);
+        let is_image = image.is_some();
+        let picture = image.map(|image| self.media.picture(window_id, &image));
         let mut tabs = store.tools().files().open_files().get_untracked();
         if let Some(tab) = tabs.iter_mut().find(|t| t.path == rel_path) {
             tab.disk_mtime_nanos = mtime_nanos;
             tab.disk_hash = content_hash;
             tab.is_image = is_image;
             tab.private = private;
-            tab.image_slot = image_slot.clone();
-            tab.image_size = image_size;
+            tab.image = picture.clone();
             store.tools().files().open_files().set(tabs);
         }
         if store.tools().files().selected_file_path().get_untracked() == rel_path {
             store.tools().files().selected_file_is_image().set(is_image);
-            store
-                .tools()
-                .files()
-                .selected_file_image_slot()
-                .set(image_slot);
-            store
-                .tools()
-                .files()
-                .selected_file_image_size()
-                .set(image_size);
+            store.tools().files().selected_file_image().set(picture);
         }
         cx.flush_reactive()?;
         Ok(())
@@ -2387,7 +2349,7 @@ fn content_hash(bytes: &[u8]) -> u64 {
 pub(super) fn read_workspace_image_payload(
     root: &Path,
     rel_path: &str,
-) -> Result<(u128, u64, u32, u32, Vec<u8>), String> {
+) -> Result<(u128, u64, Image), String> {
     const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
     let sandbox =
         WorkspaceSandbox::new(root).map_err(|_| format!("不允许访问工作区外路径: {rel_path}"))?;
@@ -2406,11 +2368,8 @@ pub(super) fn read_workspace_image_payload(
         return Err(format!("图片体积超过 10 MiB 限制: {rel_path}"));
     }
     let content_hash = fnv1a64(&bytes);
-    let img =
-        image::load_from_memory(&bytes).map_err(|e| format!("图片解码失败 {rel_path}: {e}"))?;
-    let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    Ok((mtime_nanos, content_hash, width, height, rgba.into_raw()))
+    let image = Image::decode(&bytes, None).map_err(|e| format!("图片解码失败 {rel_path}: {e}"))?;
+    Ok((mtime_nanos, content_hash, image))
 }
 
 pub(in crate::app) fn reveal_path_in_system_file_manager(path: &Path) -> Result<(), String> {
