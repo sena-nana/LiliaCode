@@ -170,8 +170,13 @@ fn pair_body(link: &HashMap<String, String>, device: &str) -> Vec<u8> {
 }
 
 fn dispatch_body(device: &str) -> Vec<u8> {
+    dispatch_body_with_id(device, "request-1")
+}
+
+/// Two requests of one device within a millisecond differ only by their id.
+fn dispatch_body_with_id(device: &str, id: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
-        "id": "request-1",
+        "id": id,
         "protocolVersion": 1,
         "sentAt": 1,
         "deviceId": device,
@@ -387,7 +392,7 @@ async fn many_commands_with_only_a_signature_run_at_the_same_time() {
 
     let mut commands = tokio::task::JoinSet::new();
     for started in 1..=COMMANDS {
-        let body = dispatch_body("phone");
+        let body = dispatch_body_with_id("phone", &format!("request-{started}"));
         let headers = signed_headers(token, &body);
         let (_, signature_only) = headers.split_once("\r\n").expect("token comes first");
         let signature_only = format!("X-Lilia-Device-Id: phone\r\n{signature_only}");
