@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use nana_ui::runtime::view::Store;
 
@@ -15,11 +16,30 @@ pub struct AwaitedMessage {
     pub query: String,
 }
 
+/// A state of an image file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFile {
+    pub path: PathBuf,
+    pub modified: Option<SystemTime>,
+    pub length: u64,
+}
+
+impl ImageFile {
+    pub fn at(path: PathBuf) -> Option<Self> {
+        let meta = std::fs::metadata(&path).ok()?;
+        Some(Self {
+            path,
+            modified: meta.modified().ok(),
+            length: meta.len(),
+        })
+    }
+}
+
 /// A picture in the messages of a conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineImage {
-    pub path: PathBuf,
-    /// Empty while it is read.
+    pub file: ImageFile,
+    /// Empty until it is read. What a rewritten file showed before stays until then.
     pub picture: Option<Picture>,
 }
 

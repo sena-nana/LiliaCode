@@ -21,9 +21,9 @@ use nana_ui_platform::WindowId;
 use crate::pictures::Image;
 use crate::plugin_results::PanelKey;
 use crate::store::{
-    AwaitedMessage, ChangeView, ConversationRow, DiagramPart, MemoryOrigin, MemoryUse, MessageHits,
-    MilestoneField, OutputAct, OutputGroup, OutputsAnswer, OverviewAnswer, ReviewComment,
-    SettingsSection, TaskAgents, TaskField, UsageAnswer, WorkbenchTab,
+    AwaitedMessage, ChangeView, ConversationRow, DiagramPart, ImageFile, MemoryOrigin, MemoryUse,
+    MessageHits, MilestoneField, OutputAct, OutputGroup, OutputsAnswer, OverviewAnswer,
+    ReviewComment, SettingsSection, TaskAgents, TaskField, UsageAnswer, WorkbenchTab,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,7 +670,7 @@ pub enum ConversationMsg {
         title: String,
     },
     /// What a message calls each, where it lies and what is in it, if it can be read.
-    InlineImagesDecoded(Vec<(String, PathBuf, Option<Image>)>),
+    InlineImagesDecoded(Vec<(String, ImageFile, Option<Image>)>),
     AttachmentThumbnailsDecoded(Vec<(String, Option<Image>)>),
     ActivateMarkdownLink(String),
     OpenMarkdownImage {

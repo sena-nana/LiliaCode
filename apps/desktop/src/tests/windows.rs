@@ -1546,3 +1546,26 @@ fn each_conversation_shows_the_picture_of_its_own_project() {
         });
     assert_eq!(width(&windows.running, MAIN), Some(3));
 }
+
+#[test]
+fn a_rewritten_picture_is_shown_anew() {
+    let mut windows = TwoWindows::open();
+    let picture = |running: &Running| {
+        let timeline = running.store(MAIN).conversation().timeline();
+        let images = timeline.inline_markdown_images().get_untracked();
+        images.get("pic.png")?.picture.clone()
+    };
+    windows.adapter.set_script(|_| text("![图](pic.png)"));
+    let place = windows.main_root.join("pic.png");
+    for width in [2, 3] {
+        super::write_sample_png(&place, width, 1, &vec![200; width as usize * 4]);
+        let had_one = picture(&windows.running).is_some();
+        windows.submit(MAIN, "画图");
+        windows.running.turn_until("it is shown", |running| {
+            let shown = picture(running);
+            assert!(shown.is_some() || !had_one);
+            shown.is_some_and(|picture| picture.size() == [width, 1])
+        });
+        windows.turn_until_idle();
+    }
+}

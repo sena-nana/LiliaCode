@@ -4,7 +4,7 @@ use super::undos::named_paths;
 use super::*;
 use crate::messages::RestoreFailure;
 use crate::pictures::Image;
-use crate::store::{CheckpointPreview, InlineImage, WorkbenchStore, is_about};
+use crate::store::{CheckpointPreview, ImageFile, InlineImage, WorkbenchStore, is_about};
 use nana_ui::runtime::view::Store;
 
 const THUMBNAIL_SIDE: u32 = 240;
@@ -558,22 +558,20 @@ impl LiliaDesktopApp {
                 {
                     continue;
                 }
-                let Some(path) = self.resolve_local_image_path(store, source) else {
+                let path = self.resolve_local_image_path(store, source);
+                let Some(file) = path.and_then(ImageFile::at) else {
                     continue;
                 };
-                let is_at = |image: &&InlineImage| image.path == path;
-                if shown.get(source).filter(is_at).is_some() {
+                if shown.get(source).is_some_and(|image| image.file == file) {
                     continue;
                 }
-                let image = before.get(source).filter(is_at).cloned();
-                let image = image.unwrap_or_else(|| {
-                    missing.push((source.to_owned(), path.clone()));
-                    InlineImage {
-                        path,
-                        picture: None,
-                    }
-                });
-                shown.insert(source.to_owned(), image);
+                let before = before.get(source);
+                let before = before.filter(|image| image.file.path == file.path);
+                if before.is_none_or(|image| image.file != file) {
+                    missing.push((source.to_owned(), file.clone()));
+                }
+                let picture = before.and_then(|image| image.picture.clone());
+                shown.insert(source.to_owned(), InlineImage { file, picture });
             }
         }
         let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) else {
@@ -586,9 +584,9 @@ impl LiliaDesktopApp {
             return;
         }
         std::thread::spawn(move || {
-            let decoded = missing.into_iter().map(|(source, path)| {
-                let image = read_image(&path, None);
-                (source, path, image)
+            let decoded = missing.into_iter().map(|(source, file)| {
+                let image = read_image(&file.path, None);
+                (source, file, image)
             });
             let decoded = ConversationMsg::InlineImagesDecoded(decoded.collect());
             dispatch_ctx.dispatch(decoded.into());
@@ -599,20 +597,21 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        items: Vec<(String, PathBuf, Option<Image>)>,
+        items: Vec<(String, ImageFile, Option<Image>)>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let timeline = session.store.conversation().timeline();
         timeline.inline_markdown_images().update(|shown| {
-            for (source, path, image) in items {
-                let Some(inline) = shown.get_mut(&source).filter(|it| it.path == path) else {
+            for (source, file, image) in items {
+                let Some(inline) = shown.get_mut(&source).filter(|it| it.file == file) else {
                     continue;
                 };
                 match image {
                     Some(image) => inline.picture = Some(self.media.picture(window_id, &image)),
-                    None => drop(shown.remove(&source)),
+                    None if inline.picture.is_none() => drop(shown.remove(&source)),
+                    None => {}
                 }
             }
         });
