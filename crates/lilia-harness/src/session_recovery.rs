@@ -98,9 +98,9 @@ fn recover_missed_session(
     if !missed.sessions.contains(session_id) {
         return Ok(());
     }
-    if let Some((_, session)) = engine.persistence().summary(session_id)? {
-        let scan = engine.scan_sessions()?;
-        settle(engine, products, conversation_id, &session, &scan)?;
+    if engine.persistence().summary(session_id)?.is_some() {
+        let scan = scan_with(engine, session_id)?;
+        settle(engine, products, conversation_id, session_id, &scan)?;
         let mut waiting = engine.subagent_manager().waiting_for_logs(&scan);
         if let Some(logs) = waiting.remove(session_id) {
             missed.subagents.insert(session_id.to_owned(), logs);
@@ -130,33 +130,49 @@ fn recover_missed_subagents(
             return Err(error);
         }
     }
-    let scan = engine.scan_sessions()?;
-    let session = scan
-        .sessions
-        .iter()
-        .find(|one| one.session_id == session_id);
-    if let Some(session) = session {
-        // What stopped the reading may have stopped the writing at startup too.
-        settle(engine, products, conversation_id, session, &scan)?;
+    let mut scan = scan_with(engine, session_id)?;
+    let mut waiting = engine.subagent_manager().waiting_for_logs(&scan);
+    if let Some(logs) = waiting.remove(session_id) {
+        // One that could be read until now.
+        let failed = |(session, _): &(String, HarnessError)| logs.contains(session);
+        if let Some(at) = scan.failed.iter().position(failed) {
+            missed.subagents.insert(session_id.to_owned(), logs);
+            return Err(scan.failed.swap_remove(at).1);
+        }
     }
+    // What stopped the reading may have stopped the writing at startup too.
+    settle(engine, products, conversation_id, session_id, &scan)?;
     engine.tell_recovered(conversation_id)?;
     missed.subagents.remove(session_id);
     Ok(())
+}
+
+/// Reads all sessions. Fails if that one could not be read.
+fn scan_with(engine: &LiliaAgentEngine, session_id: &str) -> Result<SessionScan, HarnessError> {
+    let mut scan = engine.scan_sessions()?;
+    let failed = scan.failed.iter().position(|(id, _)| id == session_id);
+    failed.map_or(Ok(()), |at| Err(scan.failed.swap_remove(at).1))?;
+    Ok(scan)
 }
 
 fn settle(
     engine: &LiliaAgentEngine,
     products: &dyn ProductRepository,
     conversation_id: &ConversationId,
-    session: &ScannedSession,
+    session_id: &str,
     scan: &SessionScan,
 ) -> Result<(), HarnessError> {
+    let mut sessions = scan.sessions.iter();
+    let Some(session) = sessions.find(|session| session.session_id == session_id) else {
+        // It was deleted.
+        return Ok(());
+    };
     let mut failure = None;
     recover_session(engine, products, session, |err| failure = Some(err));
     if let Some(failure) = failure {
         return Err(failure);
     }
-    let of = Some((conversation_id, session.session_id.as_str()));
+    let of = Some((conversation_id, session_id));
     engine.subagent_manager().settle_after_restart(scan, of)?;
     let conversation = products.get_conversation(conversation_id)?;
     if conversation.interrupted_at.is_some() {

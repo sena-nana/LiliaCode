@@ -18,7 +18,8 @@ use serde_json::Value;
 
 use crate::LiliaPermissionMode;
 use crate::subagent::{
-    CHILD_SESSION_PREFIX, DEFAULT_ROLE, INTERRUPTED_CALL, SUBAGENT_PLUGIN_ID, role_in_title,
+    CHILD_SESSION_PREFIX, DEFAULT_ROLE, INTERRUPTED_CALL, SUBAGENT_PLUGIN_ID,
+    SUBAGENT_SEND_MESSAGE_TOOL_NAME, SUBAGENT_SPAWN_TOOL_NAME, role_in_title,
 };
 use crate::timeline_projection::tool_line;
 
@@ -315,6 +316,8 @@ pub(crate) struct NamedSubagent {
     pub summary: String,
     pub end_cause: Option<SubagentEndCause>,
     pub turn_id: String,
+    /// When the log first named it. A fork copies the time.
+    pub since_ms: u64,
 }
 
 /// Whether the agent of `session` was told the result of its subagent `id`, or that it is lost.
@@ -327,11 +330,9 @@ pub(crate) fn tells_result(session: &AgentSession, id: &str) -> bool {
             let head = report.lines().next().unwrap_or_default();
             head.contains("status=\"Completed\"") || report.contains(lost)
         }),
+        // Only what a compaction copied is shortened; the log before it has the whole.
         AgentRole::Tool if message.content.contains(id) => {
-            let Ok(output) = serde_json::from_str::<Value>(&message.content) else {
-                // Shortened.
-                return true;
-            };
+            let output = serde_json::from_str::<Value>(&message.content).unwrap_or_default();
             let runs = ["finished", "runs"].map(|key| output[key].as_array());
             runs.into_iter().flatten().flatten().any(|run| {
                 run["subagent_id"] == id && (run["status"] == "completed" || run["output"] == lost)
@@ -351,27 +352,80 @@ pub(crate) struct ScannedSubagents {
 
 impl ScannedSubagents {
     pub(crate) fn of(session: &AgentSession) -> Self {
-        let named = session.events.iter().filter_map(|envelope| {
+        let mut named = started_by_calls(session);
+        for envelope in &session.events {
             let AgentEvent::SubAgentStatus { turn_id, status } = &envelope.event else {
-                return None;
+                continue;
             };
-            let named = NamedSubagent {
+            let known = named.get(&status.child_run_id);
+            let since_ms = known.map_or(envelope.meta.timestamp_unix_ms, |known| known.since_ms);
+            let now = NamedSubagent {
                 status: status.status.clone(),
                 summary: status.summary.clone(),
                 end_cause: cause_in(status.details.as_ref()),
                 turn_id: turn_id.clone(),
+                since_ms,
             };
-            Some((status.child_run_id.clone(), named))
-        });
+            named.insert(status.child_run_id.clone(), now);
+        }
         let is_subagent = session.session_id.starts_with(CHILD_SESSION_PREFIX);
         Self {
-            named: named.collect(),
+            named,
             own: is_subagent.then(|| SubagentLog::of(session)),
             compacted_from: crate::compact::compacted_from(&session.events)
                 .map(str::to_owned)
                 .collect(),
         }
     }
+}
+
+/// The subagents in the results of the calls that started them. The program may have died before
+/// the log got a status of them.
+fn started_by_calls(session: &AgentSession) -> BTreeMap<String, NamedSubagent> {
+    let calls = session.events.iter().filter_map(|envelope| {
+        let AgentEvent::ToolCallStarted {
+            turn_id,
+            call_id,
+            name,
+            ..
+        } = &envelope.event
+        else {
+            return None;
+        };
+        let starts = [SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_SEND_MESSAGE_TOOL_NAME];
+        let starts = starts.contains(&name.as_str());
+        starts.then_some((call_id.as_str(), (turn_id, envelope.meta.timestamp_unix_ms)))
+    });
+    let calls: BTreeMap<_, _> = calls.collect();
+    let mut started = BTreeMap::new();
+    if calls.is_empty() {
+        return started;
+    }
+    for message in &session.messages {
+        let result = message.metadata.as_ref();
+        let result = result.filter(|_| message.role == AgentRole::Tool);
+        let Some((turn_id, since_ms)) =
+            result.and_then(|result| calls.get(result["call_id"].as_str()?))
+        else {
+            continue;
+        };
+        let output = serde_json::from_str::<Value>(&message.content).unwrap_or_default();
+        let ids = output["subagent_ids"].as_array().into_iter().flatten();
+        for id in ids
+            .chain([&output["subagent_id"]])
+            .filter_map(Value::as_str)
+        {
+            let queued = NamedSubagent {
+                status: SubAgentRunStatus::Queued,
+                summary: String::new(),
+                end_cause: None,
+                turn_id: (*turn_id).clone(),
+                since_ms: *since_ms,
+            };
+            started.insert(id.to_owned(), queued);
+        }
+    }
+    started
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

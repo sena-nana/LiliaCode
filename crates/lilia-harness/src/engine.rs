@@ -9112,10 +9112,8 @@ mod wave1_tests {
         }
     }
 
-    #[test]
-    fn a_turn_that_times_out_stops_its_own_subagents_only() {
-        let home = tempfile::tempdir().expect("temp home");
-        let paths = lilia_storage::LiliaDataPaths::from_home(home.path());
+    fn silent_engine(home: &Path) -> (Arc<SqliteProductStore>, LiliaAgentEngine) {
+        let paths = lilia_storage::LiliaDataPaths::from_home(home);
         let writer = HomeWriter::acquire(&paths, WriterRole::Command).expect("writer");
         let store = Arc::new(SqliteProductStore::open(&writer).expect("open store"));
         let adapter = NoAnswer(ModelProtocolAdapterDescriptor {
@@ -9126,8 +9124,8 @@ mod wave1_tests {
             capability: ModelCapability::default(),
         });
         let mut config = LiliaAgentEngineConfig::new(&writer);
-        config.lilia_home = Some(home.path().to_path_buf());
-        config.workspace_root = Some(home.path().to_path_buf());
+        config.lilia_home = Some(home.to_path_buf());
+        config.workspace_root = Some(home.to_path_buf());
         config.product_store = Some(Arc::clone(&store));
         config.turn_timeout = Duration::from_secs(1);
         config.default_provider_id = Some("silent".into());
@@ -9149,10 +9147,163 @@ mod wave1_tests {
             set_as_default: true,
         }];
         let engine = LiliaAgentEngine::boot(config).expect("boot engine");
+        (store, engine)
+    }
+
+    fn conversation(store: &SqliteProductStore) -> lilia_contracts::ConversationId {
         let project = store.ensure_default_workspace_project(None).unwrap();
         let id = lilia_contracts::ConversationId::new("shared").unwrap();
         let conversation = lilia_contracts::ProductConversation::new(id, project.id, "shared");
-        let id = store.create_conversation(conversation.unwrap()).unwrap().id;
+        store.create_conversation(conversation.unwrap()).unwrap().id
+    }
+
+    type Work = Box<dyn FnOnce() + Send>;
+
+    /// A conversation whose background subagents get no thread until a test runs their work.
+    struct BeforeTheThread {
+        home: tempfile::TempDir,
+        engine: LiliaAgentEngine,
+        id: lilia_contracts::ConversationId,
+        session: String,
+        work: std::sync::mpsc::Receiver<Work>,
+    }
+
+    impl BeforeTheThread {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let (store, engine) = silent_engine(home.path());
+            let id = conversation(&store);
+            let mode = AgentPermissionMode::Ask;
+            let profile = "lilia.profile.standard";
+            let bridge = LiliaConversationBridge::new(store.as_ref(), &engine, profile, mode);
+            let session = bridge.ensure_conversation_session(&id).unwrap().session_id;
+            let (hold, work) = std::sync::mpsc::channel();
+            engine.subagent_manager().set_start_worker(move |work| {
+                hold.send(work).unwrap();
+                Ok(())
+            });
+            Self {
+                home,
+                engine,
+                id,
+                session,
+                work,
+            }
+        }
+
+        fn refuse_threads(&self) {
+            let refuse = |_| Err(std::io::Error::other("no more threads"));
+            self.engine.subagent_manager().set_start_worker(refuse);
+        }
+
+        /// It ends after one step.
+        fn spawn(&self) -> String {
+            let task = json!({ "prompt": "work", "background": true, "max_steps": 1 });
+            let request = serde_json::from_value(task).unwrap();
+            let manager = self.engine.subagent_manager();
+            let mode = AgentPermissionMode::Ask;
+            let started = manager.spawn_background(&self.session, None, mode, request, &[]);
+            started.unwrap().remove(0)
+        }
+
+        fn go_on(&self, child: &str) {
+            let stops = self.engine.conversation_stops();
+            let stop = stops.watch(&self.id, stops.mark());
+            let manager = self.engine.subagent_manager();
+            let mode = AgentPermissionMode::Ask;
+            manager
+                .continue_subagent(&self.session, child, mode, stop)
+                .unwrap();
+        }
+
+        fn status(&self, child: &str) -> SubAgentRunStatus {
+            let nodes = self.engine.subagents(&self.session).unwrap();
+            let node = nodes.into_iter().find(|node| node.subagent_id == child);
+            node.unwrap().status
+        }
+
+        /// What a turn finds that ends now: the results, and what it waits for.
+        fn at_the_end_of_a_turn(&self) -> (Vec<(String, SubAgentRunStatus)>, Vec<String>) {
+            let manager = self.engine.subagent_manager();
+            let now = Some(Duration::ZERO);
+            let (finished, running) = manager.wait_background(&self.session, &[], now, &|| false);
+            assert_eq!(manager.has_active(&self.id), !running.is_empty());
+            let finished = finished.into_iter();
+            let finished = finished.map(|run| (run.subagent_id, run.status));
+            (finished.collect(), running)
+        }
+    }
+
+    #[test]
+    fn a_turn_waits_for_a_subagent_whose_thread_does_not_run_yet() {
+        let before = BeforeTheThread::new();
+        let child = before.spawn();
+        for _ in 0..2 {
+            assert_eq!(before.status(&child), SubAgentRunStatus::Queued);
+            let waits = (Vec::new(), vec![child.clone()]);
+            assert_eq!(before.at_the_end_of_a_turn(), waits);
+
+            before.work.recv().unwrap()();
+
+            let failed = (child.clone(), SubAgentRunStatus::Failed);
+            assert_eq!(before.at_the_end_of_a_turn(), (vec![failed], Vec::new()));
+            before.go_on(&child);
+        }
+    }
+
+    #[test]
+    fn a_subagent_can_be_stopped_before_its_thread_runs() {
+        let before = BeforeTheThread::new();
+        let child = before.spawn();
+        for _ in 0..2 {
+            assert!(before.engine.interrupt_session(&before.session).unwrap());
+
+            before.work.recv().unwrap()();
+
+            assert_eq!(before.status(&child), SubAgentRunStatus::Cancelled);
+            assert_eq!(before.at_the_end_of_a_turn(), (Vec::new(), Vec::new()));
+            before.go_on(&child);
+        }
+    }
+
+    #[test]
+    fn a_subagent_that_gets_no_thread_failed() {
+        let before = BeforeTheThread::new();
+        let started = before.spawn();
+        before.work.recv().unwrap()();
+        before.at_the_end_of_a_turn();
+        before.refuse_threads();
+        before.go_on(&started);
+        for child in [started, before.spawn()] {
+            assert_eq!(before.status(&child), SubAgentRunStatus::Failed);
+        }
+        let (finished, running) = before.at_the_end_of_a_turn();
+        assert_eq!((finished.len(), running.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_subagent_that_ends_before_it_has_a_log_failed() {
+        let before = BeforeTheThread::new();
+        let path = before.home.path().join("agent/sessions.sqlite3");
+        let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON agent_sessions
+                      WHEN new.session_id LIKE 'sess-subagent-%'
+                      BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(refuse).unwrap();
+        let child = before.spawn();
+
+        before.work.recv().unwrap()();
+
+        assert_eq!(before.status(&child), SubAgentRunStatus::Failed);
+        let failed = (child, SubAgentRunStatus::Failed);
+        assert_eq!(before.at_the_end_of_a_turn(), (vec![failed], Vec::new()));
+    }
+
+    #[test]
+    fn a_turn_that_times_out_stops_its_own_subagents_only() {
+        let home = tempfile::tempdir().expect("temp home");
+        let (store, engine) = silent_engine(home.path());
+        let id = conversation(&store);
         let mode = AgentPermissionMode::Ask;
         let bridge =
             LiliaConversationBridge::new(store.as_ref(), &engine, "lilia.profile.standard", mode);

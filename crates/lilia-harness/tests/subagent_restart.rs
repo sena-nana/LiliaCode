@@ -401,19 +401,48 @@ fn damage_child_logs(home: &Path) {
     assert!(db.execute(&damage, []).unwrap() > 0);
 }
 
+/// As if the program had died before the logs of the conversations got a status of a subagent.
+fn forget_statuses(home: &Path) {
+    let db = rusqlite::Connection::open(home.join("agent/sessions.sqlite3")).unwrap();
+    let logs = format!("SELECT session_id, payload_json FROM agent_sessions WHERE NOT {IS_CHILD}");
+    let mut logs = db.prepare(&logs).unwrap();
+    let logs = logs.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    let logs: Vec<(String, String)> = logs.unwrap().map(Result::unwrap).collect();
+    for (session, log) in logs {
+        let mut log: Value = serde_json::from_str(&log).unwrap();
+        let events = log["events"].as_array_mut().unwrap();
+        events.retain(|event| event["event"]["type"] != "sub_agent_status");
+        for (event, sequence) in events.iter_mut().zip(1..) {
+            event["sequence"] = json!(sequence);
+        }
+        let last = events.len();
+        log["next_event_sequence"] = json!(last);
+        db.execute(
+            "UPDATE agent_sessions SET payload_json = ?1, next_event_sequence = ?2
+             WHERE session_id = ?3",
+            rusqlite::params![log.to_string(), last as i64, session],
+        )
+        .unwrap();
+    }
+    db.execute("DELETE FROM session_summaries", []).unwrap();
+}
+
 #[test]
 fn a_result_whose_log_the_database_did_not_give_at_first_is_delivered_once() {
-    for starts_again in [false, true] {
+    for (starts_again, has_status) in [(false, true), (true, true), (false, false)] {
         let home = tempfile::tempdir().unwrap();
         let chat = kill(home.path(), "before the delivery", &json!({}));
+        if !has_status {
+            forget_statuses(home.path());
+        }
         let failing = FailingLogs::new(home.path(), "next_event_sequence", IS_CHILD);
         let adapter = ScriptedAdapter::new(vec![text("ok")]);
         let mut runtime = open(home.path(), &adapter);
         for _ in 0..2 {
             let shown = runtime.conversation_messages(&chat).unwrap();
             assert!(!shown.is_empty(), "it can still be read");
-            let node = only_subagent(&runtime, &chat);
-            runtime.subagent_overviews(&chat, &[node]);
+            let nodes = runtime.conversation_subagents(&chat).unwrap();
+            runtime.subagent_overviews(&chat, &nodes);
             let refused = runtime.run_conversation_prompt(&chat, "go on").unwrap_err();
             assert!(matches!(refused, HarnessError::Persistence(_)));
             let refused = refused.to_string();
@@ -435,8 +464,45 @@ fn a_result_whose_log_the_database_did_not_give_at_first_is_delivered_once() {
         let requests = adapter.requests();
         let told = requests.iter().map(last_user);
         let deliveries = told.filter(|message| message.contains("CHILD FINDINGS"));
-        assert_eq!(deliveries.count(), 1, "starts again: {starts_again}");
+        let case = format!("starts again: {starts_again}, status: {has_status}");
+        assert_eq!(deliveries.count(), 1, "{case}");
     }
+}
+
+#[test]
+fn a_result_is_kept_if_the_log_of_the_conversation_fails_once_the_other_can_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = kill(home.path(), "before the delivery", &json!({}));
+    let failing = FailingLogs::new(home.path(), "next_event_sequence", IS_CHILD);
+    let adapter = ScriptedAdapter::new(vec![text("ok")]);
+    let runtime = open(home.path(), &adapter);
+    drop(failing);
+    let is_parent = format!("NOT {IS_CHILD}");
+    let failing = FailingLogs::new(home.path(), "next_event_sequence", &is_parent);
+    runtime.run_conversation_prompt(&chat, "go on").unwrap_err();
+    drop(failing);
+
+    runtime.run_conversation_prompt(&chat, "go on").unwrap();
+
+    let told = last_user(&adapter.requests().pop().unwrap());
+    assert!(told.contains("CHILD FINDINGS"));
+}
+
+#[test]
+fn a_fork_is_not_told_that_a_result_from_before_it_is_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = kill(home.path(), "before the delivery", &json!({}));
+    damage_child_logs(home.path());
+    let adapter = ScriptedAdapter::new(vec![text("ok")]);
+    let runtime = open(home.path(), &adapter);
+    let fork = runtime.fork_conversation(&chat, None).unwrap().id;
+    runtime.delete_conversation(&chat).unwrap();
+    drop(runtime);
+
+    let runtime = open(home.path(), &adapter);
+    runtime.run_conversation_prompt(&fork, "go on").unwrap();
+
+    assert!(!hears_of_a_subagent(&adapter));
 }
 
 #[test]
@@ -605,7 +671,8 @@ fn a_turn_does_not_wait_for_what_a_dropped_turn_started() {
         give_up(&runtime, &chat);
         std::fs::write(&may_end, "").unwrap();
         let begun = Instant::now();
-        while !child_log(home.path()).unwrap().contains("final_response") {
+        let has_ended = || child_log(home.path()).is_some_and(|log| log.contains("final_response"));
+        while !has_ended() {
             assert!(begun.elapsed() < Duration::from_secs(30), "way {way}");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -706,13 +773,17 @@ fn a_log_that_cannot_be_read_costs_only_its_own_subagent() {
 
 #[test]
 fn the_agent_is_told_once_that_the_result_in_a_damaged_log_is_gone() {
-    for (dies, starts_again) in [
-        ("before the delivery", false),
-        ("before the delivery", true),
-        ("while its parent waits", true),
+    for (dies, starts_again, has_status) in [
+        ("before the delivery", false, true),
+        ("before the delivery", true, true),
+        ("before the delivery", false, false),
+        ("while its parent waits", true, true),
     ] {
         let home = tempfile::tempdir().unwrap();
         let chat = kill(home.path(), dies, &json!({}));
+        if !has_status {
+            forget_statuses(home.path());
+        }
         damage_child_logs(home.path());
         let adapter = ScriptedAdapter::new(vec![text("ok")]);
         let mut runtime = open(home.path(), &adapter);
@@ -731,7 +802,10 @@ fn the_agent_is_told_once_that_the_result_in_a_damaged_log_is_gone() {
         let lost = lilia_contracts::harness_subagent_lost_result();
         let told = requests.iter().map(last_user);
         let told = told.filter(|message| message.contains(lost)).count();
-        assert_eq!(told, 1, "{dies}, starts again: {starts_again}");
+        assert_eq!(
+            told, 1,
+            "{dies}, starts again: {starts_again}, status: {has_status}"
+        );
     }
 }
 

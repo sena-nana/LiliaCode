@@ -23,7 +23,7 @@ const SESSIONS_DB_FILE: &str = "sessions.sqlite3";
 /// incompatible layout must raise it so that older programs refuse the file.
 const SESSION_SCHEMA_VERSION: i64 = 0;
 /// Has to be raised when a summary of the same log becomes another one. All are made again then.
-const SUMMARY_VERSION: i64 = 1;
+const SUMMARY_VERSION: i64 = 2;
 
 /// The event sequence and the time of a log.
 type StoredAs = (i64, i64);

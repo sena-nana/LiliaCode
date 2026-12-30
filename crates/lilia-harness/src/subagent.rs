@@ -978,9 +978,13 @@ pub struct SubagentManager {
     automations: Mutex<BTreeMap<String, String>>,
     background: Mutex<BackgroundRuns>,
     background_changed: Condvar,
+    start_worker: RwLock<StartWorker>,
     /// How far the subagents that do not work got, by id, for those whose log was read.
     ended: Mutex<HashMap<String, EndedRun>>,
 }
+
+/// Starts a thread for a subagent in the background.
+type StartWorker = Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
 
 type ActiveSessionSkillsMap = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
@@ -1048,6 +1052,11 @@ impl ChildEnd {
             ..Self::failed(SubagentEndCause::Stopped, "Cancelled by request")
         }
     }
+}
+
+fn role_of(spec: &SubagentTaskSpec) -> &str {
+    let role = spec.role.as_deref().map(str::trim);
+    role.filter(|role| !role.is_empty()).unwrap_or(DEFAULT_ROLE)
 }
 
 /// Everything the children of one spawn request share.
@@ -1200,13 +1209,7 @@ fn failed_outcome(
     SubagentRunOutcome {
         subagent_id,
         child_session_id: String::new(),
-        role: spec
-            .role
-            .as_deref()
-            .map(str::trim)
-            .filter(|role| !role.is_empty())
-            .unwrap_or("worker")
-            .to_owned(),
+        role: role_of(spec).to_owned(),
         status: SubAgentRunStatus::Failed,
         summary: reason.to_owned(),
         output: String::new(),
@@ -1296,6 +1299,10 @@ impl SubagentManager {
             automations: Mutex::default(),
             background: Mutex::default(),
             background_changed: Condvar::new(),
+            start_worker: RwLock::new(Arc::new(|work| {
+                let thread = std::thread::Builder::new().name("lilia-subagent".into());
+                thread.spawn(work).map(drop)
+            })),
             ended: Mutex::default(),
         }
     }
@@ -1313,6 +1320,14 @@ impl SubagentManager {
         if let Ok(mut guard) = self.approval_broker.write() {
             *guard = broker;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_start_worker(
+        &self,
+        start: impl Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        *self.start_worker.write().unwrap() = Arc::new(start);
     }
 
     pub fn discover_custom_agents(&self, parent_session_id: &str) -> Vec<CustomAgentDefinition> {
@@ -1704,7 +1719,7 @@ impl SubagentManager {
     }
 
     pub(crate) fn has_active(&self, conversation: &lilia_contracts::ConversationId) -> bool {
-        // One that was just started in the background has no entry yet.
+        // The result of one that just ended may not be there yet.
         let is_started = self.background.lock().is_ok_and(|runs| {
             let mut told = runs.running.values();
             told.any(|told| told.owner == conversation.as_str())
@@ -1949,25 +1964,43 @@ impl SubagentManager {
                 guard.running.insert(id.clone(), turns.clone());
             }
         }
+        // They count for the conversation, and can be stopped, before their threads run.
+        for (id, spec) in ids.iter().zip(&plan.task_specs) {
+            self.enter(
+                id,
+                (parent_session_id, None, parent_call_id),
+                spec,
+                turns.clone(),
+            );
+        }
+        if earlier.stop.as_ref().is_some_and(StopWatch::is_stopped) {
+            let stopped = self.mark_stopped(|id, _| ids.iter().any(|one| one == id))?;
+            self.cancel_stopped(&stopped);
+            self.end_stopped(parent_session_id, &stopped);
+        }
+        let start = self.start_worker.read();
+        let start = start.map_or_else(
+            |poisoned| Arc::clone(&poisoned.into_inner()),
+            |it| Arc::clone(&it),
+        );
         for (index, id) in ids.iter().enumerate() {
             let manager = Arc::clone(self);
-            let plan = Arc::clone(&plan);
-            let id = id.clone();
-            let parent_session_id = parent_session_id.to_owned();
-            let parent_call_id = parent_call_id.map(str::to_owned);
+            let shared = Arc::clone(&plan);
+            let child = id.clone();
+            let parent = parent_session_id.to_owned();
+            let call = parent_call_id.map(str::to_owned);
             let earlier = Arc::clone(&earlier);
-            std::thread::spawn(move || {
-                let spec = &plan.task_specs[index];
+            let work = move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     manager.run_single_child(
-                        &id,
-                        &parent_session_id,
+                        &child,
+                        &parent,
                         None,
-                        parent_call_id.as_deref(),
-                        &plan,
+                        call.as_deref(),
+                        &shared,
                         &earlier,
                         is_parallel,
-                        spec,
+                        &shared.task_specs[index],
                     )
                 }))
                 .unwrap_or_else(|_| {
@@ -1975,22 +2008,112 @@ impl SubagentManager {
                         "subagent worker thread panicked".into(),
                     ))
                 });
-                let outcome = result.unwrap_or_else(|err| {
-                    // It may not have come to the point where it takes over the one it claimed.
-                    manager.release_worktree(&id);
-                    failed_outcome(id.clone(), spec, &plan.budget, &err.to_string())
-                });
-                let is_stopped = manager.is_stopped(&id);
-                if let Ok(mut guard) = manager.background.lock()
-                    && let Some(told) = guard.running.remove(&id)
-                    && !is_stopped
-                {
-                    guard.finished.entry(told).or_default().push(outcome);
-                }
-                manager.background_changed.notify_all();
-            });
+                manager.end_in_background(
+                    &child,
+                    (&parent, call.as_deref()),
+                    &shared,
+                    index,
+                    result,
+                );
+            };
+            if let Err(error) = start(Box::new(work)) {
+                self.forget_turn(id);
+                let parent = (parent_session_id, parent_call_id);
+                self.end_in_background(id, parent, &plan, index, Err(error.into()));
+            }
         }
         Ok(())
+    }
+
+    fn end_in_background(
+        &self,
+        subagent_id: &str,
+        (parent_session_id, parent_call_id): (&str, Option<&str>),
+        plan: &SpawnPlan,
+        index: usize,
+        result: Result<SubagentRunOutcome, HarnessError>,
+    ) {
+        let outcome = result.unwrap_or_else(|err| {
+            // It may not have come to the point where it takes over the one it claimed.
+            self.release_worktree(subagent_id);
+            let reason = err.to_string();
+            if self.is_at_work(subagent_id) {
+                self.fail_subagent_start(
+                    subagent_id,
+                    parent_session_id,
+                    None,
+                    parent_call_id,
+                    &reason,
+                    false,
+                );
+            }
+            let spec = &plan.task_specs[index];
+            failed_outcome(subagent_id.to_owned(), spec, &plan.budget, &reason)
+        });
+        let is_stopped = self.is_stopped(subagent_id);
+        if let Ok(mut guard) = self.background.lock()
+            && let Some(told) = guard.running.remove(subagent_id)
+            && !is_stopped
+        {
+            guard.finished.entry(told).or_default().push(outcome);
+        }
+        self.background_changed.notify_all();
+    }
+
+    /// From now on the subagent is one of the conversation, which can stop it.
+    fn enter(
+        &self,
+        subagent_id: &str,
+        (parent_session_id, parent_turn_id, parent_call_id): (&str, Option<&str>, Option<&str>),
+        spec: &SubagentTaskSpec,
+        turns: TurnsOf,
+    ) {
+        let child_session_id = child_session_id(subagent_id);
+        if let Ok(mut map) = self.parent_sessions.write() {
+            map.insert(child_session_id.clone(), parent_session_id.to_owned());
+        }
+        let role = role_of(spec);
+        let summary = format!("Queued {role} subagent");
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(
+                subagent_id.to_owned(),
+                ActiveSubagentEntry {
+                    record: SubagentRecord {
+                        subagent_id: subagent_id.to_owned(),
+                        parent_session_id: parent_session_id.to_owned(),
+                        child_session_id,
+                        role: role.to_owned(),
+                        status: SubAgentRunStatus::Queued,
+                        summary: summary.clone(),
+                    },
+                    end_cause: None,
+                    parent_event_id: parent_call_id.map(str::to_owned),
+                    event_count: 1,
+                    progress: SubagentProgress {
+                        title: spec.title.clone(),
+                        role: telling_role(role),
+                        ..SubagentProgress::default()
+                    },
+                    cancel_flag: Arc::default(),
+                    cancel_notify: Arc::default(),
+                    active_tool_handle: None,
+                    owner: turns.owner,
+                    automation: turns.automation,
+                    spec: spec.clone(),
+                    awaiting_approval: false,
+                    inbox: Vec::new(),
+                },
+            );
+        }
+        self.record_parent_status(
+            parent_session_id,
+            parent_turn_id,
+            parent_call_id,
+            subagent_id,
+            SubAgentRunStatus::Queued,
+            &summary,
+            None,
+        );
     }
 
     fn next_subagent_id(&self, parent_session_id: &str) -> String {
@@ -2358,7 +2481,8 @@ impl SubagentManager {
         waiting
     }
 
-    /// Who has the subagent `id`, found without its log. A fork heard nothing more of it.
+    /// Who has the subagent `id`, found without its log. A fork hears nothing of those that it
+    /// copied.
     fn hearer_of<'a>(
         &self,
         id: &str,
@@ -2367,22 +2491,27 @@ impl SubagentManager {
         let store = self.product_store.as_ref()?;
         let worktree = self.preserved_worktree(id);
         let parent = worktree.map(|worktree| worktree.parent_session_id);
-        let has_it = |session: &ScannedSession| {
-            session.subagents.named.contains_key(id) || parent.as_ref() == Some(&session.session_id)
-        };
-        let lines = by_id.keys().map(|session| line_of(session, by_id));
-        let lines = lines.filter(|line| line.iter().any(|session| has_it(session)));
-        let hearers = lines.filter_map(|line| {
-            let session = line.first()?.session_id.as_str();
+        by_id.keys().find_map(|session| {
+            let line = line_of(session, by_id);
+            let named = line.iter().filter_map(|one| one.subagents.named.get(id));
+            let since = named.map(|named| named.since_ms).min();
+            let is_parent = line
+                .iter()
+                .any(|one| parent.as_ref() == Some(&one.session_id));
+            if since.is_none() && !is_parent {
+                return None;
+            }
             let conversation = store.find_conversation_by_session(session).ok()??;
             let bindings = store.list_bindings_for_conversation(&conversation).ok()?;
-            (bindings.first()?.agent_session.as_str() == session).then_some(())?;
+            let is_bound = bindings.first()?.agent_session.as_str() == *session;
             let conversation = store.get_conversation(&conversation).ok()?;
-            let age = (conversation.created_at, conversation.forked_from.is_some());
-            Some((age, conversation.id.as_str().to_owned(), line))
-        });
-        let (_, conversation, line) = hearers.min_by_key(|(age, ..)| *age)?;
-        Some(Hearer { conversation, line })
+            let is_copied = conversation.forked_from.is_some()
+                && since.is_some_and(|since| (since as i64) < conversation.created_at);
+            (is_bound && !is_copied).then(|| Hearer {
+                conversation: conversation.id.as_str().to_owned(),
+                line,
+            })
+        })
     }
 
     fn is_told(&self, hearer: &Hearer<'_>, id: &str) -> bool {
@@ -3313,13 +3442,7 @@ impl SubagentManager {
         let parent_plan_mode = plan.plan_mode;
         let parent_permission_mode = plan.permission_mode;
         let child_session_id = child_session_id(&subagent_id);
-        let role = spec
-            .role
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or(DEFAULT_ROLE)
-            .to_owned();
+        let role = role_of(spec).to_owned();
         let custom_agent = self
             .discover_custom_agents(parent_session_id)
             .into_iter()
@@ -3395,65 +3518,28 @@ impl SubagentManager {
             })
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
 
-        if let Ok(mut map) = self.parent_sessions.write() {
-            map.insert(child_session_id.clone(), parent_session_id.to_owned());
-        }
-
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
-        // The turn may have ended since it started one in the background.
-        let told = self.background.lock().ok();
-        let told = told.and_then(|runs| runs.running.get(&subagent_id).cloned());
-        let turns =
-            told.unwrap_or_else(|| self.turns_of_child(parent_session_id, &child_session_id));
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.insert(
-                subagent_id.clone(),
-                ActiveSubagentEntry {
-                    record: SubagentRecord {
-                        subagent_id: subagent_id.clone(),
-                        parent_session_id: parent_session_id.to_owned(),
-                        child_session_id: child_session_id.clone(),
-                        role: role.clone(),
-                        status: SubAgentRunStatus::Queued,
-                        summary: format!("Queued {role} subagent"),
-                    },
-                    end_cause: None,
-                    parent_event_id: parent_call_id.map(str::to_owned),
-                    event_count: 1,
-                    progress: SubagentProgress {
-                        title: spec.title.clone(),
-                        role: telling_role(&role),
-                        max_steps: Some(max_steps),
-                        max_total_tokens: effective_budget.max_total_tokens,
-                        ..SubagentProgress::default()
-                    },
-                    cancel_flag: Arc::clone(&cancel_flag),
-                    cancel_notify: Arc::clone(&cancel_notify),
-                    active_tool_handle: None,
-                    owner: turns.owner.clone(),
-                    automation: turns.automation.clone(),
-                    spec: spec.clone(),
-                    awaiting_approval: false,
-                    inbox: Vec::new(),
-                },
+        let background = self.background.lock();
+        if !background.is_ok_and(|runs| runs.running.contains_key(&subagent_id)) {
+            self.enter(
+                &subagent_id,
+                (parent_session_id, parent_turn_id, parent_call_id),
+                spec,
+                self.turns_of_child(parent_session_id, &child_session_id),
             );
         }
-
-        self.record_parent_status(
-            parent_session_id,
-            parent_turn_id,
-            parent_call_id,
-            &subagent_id,
-            SubAgentRunStatus::Queued,
-            &format!("Queued {role} subagent"),
-            None,
-        );
-        if earlier.stop.as_ref().is_some_and(StopWatch::is_stopped) {
-            let stopped = self.mark_stopped(|id, _| id == subagent_id)?;
-            self.cancel_stopped(&stopped);
-            self.end_stopped(parent_session_id, &stopped);
-        }
+        let entered = self.entries.lock().ok().and_then(|mut entries| {
+            let entry = entries.get_mut(&subagent_id)?;
+            entry.progress.max_steps = Some(max_steps);
+            entry.progress.max_total_tokens = effective_budget.max_total_tokens;
+            let turns = TurnsOf {
+                owner: entry.owner.clone(),
+                automation: entry.automation.clone(),
+            };
+            let cancel_flag = Arc::clone(&entry.cancel_flag);
+            Some((turns, cancel_flag, Arc::clone(&entry.cancel_notify)))
+        });
+        let (turns, cancel_flag, cancel_notify) = entered
+            .ok_or_else(|| HarnessError::Runtime("subagent registry mutex poisoned".into()))?;
 
         let mut child_prompt = if earlier.run.is_some() {
             spec.prompt.clone()
