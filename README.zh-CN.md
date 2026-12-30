@@ -45,7 +45,7 @@ cargo xtask release windows --tag vX.Y.Z
 cargo xtask installer-smoke --tag vX.Y.Z
 ```
 
-推送 `v*` tag 后，GitHub workflow 创建 draft Release，发布 `latest.json` 与带签名的更新归档，并执行安装、启动、CLI、单实例、升级和卸载 smoke。签名配置使用 `LILIA_SIGNING_*`，运行时更新验证使用 `LILIA_UPDATER_*`。
+推送 `v*` tag 后，GitHub workflow 创建 draft Release，发布 `latest.json` 与带签名的更新归档，并执行安装、启动、CLI、单实例、升级和卸载 smoke。签名配置使用 `LILIA_SIGNING_*`，归档的下载地址和核对签名的公钥使用 `LILIA_UPDATER_*`。应用只检查有没有新版本，不会自己安装。
 
 Android companion 发布前至少运行 `cargo xtask android test` 与 `cargo xtask android build`；真实设备能力通过 `cargo xtask android smoke` 单独确认。
 

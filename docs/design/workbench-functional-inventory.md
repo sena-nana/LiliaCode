@@ -26,7 +26,7 @@
 | 设置：Agent/模型 | 交互开关、自定义 Agent CRUD、模型和端点、凭据、助手/功能模型映射 | AgentInteractionService、ProviderRuntimeSettingsService、ProviderCredentialService | 配置失败回滚；凭据不显示或写普通日志；运行中变更的生效边界明确 |
 | 设置：扩展 | Skill/Plugin 安装启用删除、Hooks 编辑保存、MCP 注册/凭据/资源/提示词 | ExtensionsModule、HookDocumentsService、共享 Agent registry | 无效注册不覆盖旧值；请求结果归属原服务；删除有真实确认语义 |
 | 设置：配对与用量 | 远程主机/设备/配对/撤销、保持唤醒、用量筛选 | RemoteFeature/UsageFeature；共享权限与用量记录 | 撤销后请求拒绝；用量按筛选权威重读；配对信息不泄漏 |
-| 设置：更新/导入 | 检查/安装更新、发布页面、数据源选择/预览/执行/重置 | DesktopUpdateService + Jobs、ImportFeature | 状态机/进度、重复安装拒绝、失败恢复、导入失败不修改原数据 |
+| 设置：更新/导入 | 检查更新、打开发布页面、数据源选择/预览/执行/重置 | DesktopUpdateService + Jobs、ImportFeature | 状态机/进度、失败恢复、导入失败不修改原数据 |
 | 窗口/壳 | 命令面板、菜单、分栏/调整、关闭/移动到新窗、状态恢复 | WindowRoute、WorkspaceSessions、NativeWorkspaceTopologyState | 窗口与窗格身份校验；窄窗切换保留资源；坏布局保留原字节再回落 |
 
 ## 后台执行与退出归属

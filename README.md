@@ -43,7 +43,7 @@ cargo xtask release windows --tag vX.Y.Z
 cargo xtask installer-smoke --tag vX.Y.Z
 ```
 
-The `v*` GitHub workflow builds a draft release, publishes `latest.json` with the signed updater archive, and runs installer smoke. Signing uses `LILIA_SIGNING_*`; runtime updater verification uses `LILIA_UPDATER_*`.
+The `v*` GitHub workflow builds a draft release, publishes `latest.json` with the signed updater archive, and runs installer smoke. Signing uses `LILIA_SIGNING_*`; the download address of the archive and the key that checks its signature use `LILIA_UPDATER_*`. The app only checks whether there is a new version and does not install it.
 
 ## License
 
