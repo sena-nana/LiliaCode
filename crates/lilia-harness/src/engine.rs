@@ -9080,8 +9080,10 @@ mod wave1_tests {
         );
     }
 
-    /// A turn gets no answer, and its subagents look around for ever.
+    /// A turn gets no answer. Its subagents look around for ever, except those that are to wait.
     struct NoAnswer(ModelProtocolAdapterDescriptor);
+
+    const WAIT: &str = "wait for ever";
 
     impl ModelProtocolAdapter for NoAnswer {
         fn descriptor(&self) -> &ModelProtocolAdapterDescriptor {
@@ -9094,10 +9096,12 @@ mod wave1_tests {
             request: ModelGenerateRequest,
         ) -> ModelAdapterFuture {
             let messages = serde_json::to_string(&request.request.messages).unwrap();
-            let is_child = messages.contains("child subagent");
+            let looks = messages.contains("child subagent") && !messages.contains(WAIT);
             Box::pin(async move {
-                let pause = if is_child { 50 } else { 60_000 };
-                tokio::time::sleep(Duration::from_millis(pause)).await;
+                if !looks {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 Ok(AgentModelGenerateResult {
                     message: AgentMessage::assistant(""),
                     reasoning: None,
@@ -9148,7 +9152,6 @@ mod wave1_tests {
         config.lilia_home = Some(home.to_path_buf());
         config.workspace_root = Some(home.to_path_buf());
         config.product_store = Some(Arc::clone(&store));
-        config.turn_timeout = Duration::from_secs(1);
         config.default_provider_id = Some("silent".into());
         config.providers = vec![LiliaProviderConfig::Adapter {
             descriptor: ProviderInstanceDescriptor {
@@ -9323,26 +9326,29 @@ mod wave1_tests {
     #[test]
     fn a_turn_that_times_out_stops_its_own_subagents_only() {
         let home = tempfile::tempdir().expect("temp home");
-        let (store, engine) = silent_engine(home.path());
+        let (store, mut engine) = silent_engine(home.path());
+        // Only for turns: the subagents have the limit from before.
+        engine.turn_timeout = Duration::from_secs(1);
         let id = conversation(&store);
         let mode = AgentPermissionMode::Ask;
         let bridge =
             LiliaConversationBridge::new(store.as_ref(), &engine, "lilia.profile.standard", mode);
-        let session = bridge.ensure_conversation_session(&id).unwrap().session_id;
+        // A turn that is tried again may go on in another one.
+        let session = || bridge.ensure_conversation_session(&id).unwrap().session_id;
         let manager = engine.subagent_manager();
         let spawn = || {
-            let task = json!({ "prompt": "work", "background": true, "max_steps": 100 });
+            let task = json!({ "prompt": WAIT, "background": true });
             let request = serde_json::from_value(task).unwrap();
-            let started = manager.spawn_background(&session, None, mode, request, &[]);
+            let started = manager.spawn_background(&session(), None, mode, request, &[]);
             started.unwrap().remove(0)
         };
         let status = |child: &String| {
-            let nodes = manager.live_nodes(&session);
+            let nodes = manager.live_nodes(&session());
             let node = nodes.into_iter().find(|node| node.subagent_id == *child);
             node.map(|node| node.status)
         };
         let works = |child| {
-            (0..200).any(|_| {
+            (0..6_000).any(|_| {
                 std::thread::sleep(Duration::from_millis(10));
                 status(child) == Some(SubAgentRunStatus::Running)
             })
@@ -9361,10 +9367,10 @@ mod wave1_tests {
 
         let of_user = spawn();
         assert!(works(&of_user));
-        engine.stop_work_of(&session, &[], StartedBy::ThisTurn);
+        engine.stop_work_of(&session(), &[], StartedBy::ThisTurn);
         assert_eq!(status(&of_user), Some(SubAgentRunStatus::Cancelled));
         assert_eq!(status(&of_run), Some(SubAgentRunStatus::Running));
-        engine.interrupt_session(&session).unwrap();
+        engine.interrupt_session(&session()).unwrap();
         assert_eq!(status(&of_run), Some(SubAgentRunStatus::Cancelled));
     }
 }
