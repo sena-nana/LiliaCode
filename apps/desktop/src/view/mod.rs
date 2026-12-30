@@ -36,7 +36,7 @@ use crate::panels::{
 use crate::store::{
     AssetsStoreStoreFields, AutomationsStoreStoreFields, BrowserStoreStoreFields,
     ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, MemoriesStoreStoreFields,
-    MergeStoreStoreFields, ModalSurface, ProjectPageStoreStoreFields, SettingsEditor,
+    MergeStoreStoreFields, PluginsStoreStoreFields, ProjectPageStoreStoreFields, SettingsEditor,
     SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     WorkplaceStoreStoreFields, activate_dock_tab, dock_id_for_tab, normalize_right_panel,
@@ -617,14 +617,19 @@ pub fn mount_workbench_view_with_handles(
                 ));
             }
             if closing.root == plugin_offer_dialog_id
-                && ModalSurface::PluginOffer.is_open_untracked(store)
+                && store.plugins().offer().get_untracked().is_some()
             {
                 view_cx.dispatch_program_all(DesktopMessage::from(
                     crate::messages::PluginMsg::AnswerOffer { allowed: false },
                 ));
             }
             if closing.root == replace_answers_dialog_id
-                && ModalSurface::ReplaceAnswers.is_open_untracked(store)
+                && store
+                    .conversation()
+                    .overlays()
+                    .answer_replacement()
+                    .get_untracked()
+                    .is_some_and(|replacement| replacement.asked().is_some())
             {
                 view_cx.dispatch_program_all(DesktopMessage::from(
                     ConversationMsg::CancelReplaceAnswers,

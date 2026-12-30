@@ -1208,8 +1208,6 @@ fn escape_closes_the_editor_and_keeps_what_was_written() {
     let mut page = Page::open_automations();
     page.fill_editor("巡检");
     let store = page.desk.store();
-    let modal = crate::store::active_modal_untracked(store);
-    assert_eq!(modal, Some(crate::store::ModalSurface::AutomationEditor));
     page.route("Escape", false);
     let automations = store.project_page().automations();
     assert!(!automations.editor_open().get_untracked());

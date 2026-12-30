@@ -653,3 +653,46 @@ fn diagrams_fit_in_both_themes() {
         }
     }
 }
+
+#[test]
+fn a_shortcut_does_not_replace_an_open_dialog() {
+    type Open<'a> = &'a dyn Fn(&mut Page);
+
+    let mut page = Page::open_design();
+    let asset = page.add_diagram(writes());
+    let milestone = page.add_milestone("阶段 2", |_| {});
+    let first = page.add_to("统一写入入口", &milestone);
+    let second = page.add("旧调用方改用新入口", |task| {
+        task.depends_on = vec![first.id.clone()];
+    });
+    page.click(&row(&asset));
+    let shown = page.desk.store().project_page();
+    let [milestone, second] = [milestone.id.as_str(), second.id.as_str()].map(str::to_owned);
+    let dialogs: [(&str, Open<'_>); 4] = [
+        ("enlarged", &|page| page.click(DIAGRAM_ENLARGE)),
+        ("new milestone", &|_| shown.new_milestone_open().set(true)),
+        ("complete early", &|_| {
+            shown.complete_early().set(Some(milestone.clone()));
+        }),
+        ("start early", &|_| {
+            shown.start_early().set(Some(second.clone()))
+        }),
+    ];
+    for (name, open) in dialogs {
+        open(&mut page);
+        page.handle_program_messages();
+        let cx = page.desk.document.context_mut();
+        let app = &mut page.desk.app;
+        let palette = key("k", true);
+        app.handle_key_shortcut(WindowId::PRIMARY, cx, None, &palette, false)
+            .unwrap();
+        page.handle_program_messages();
+        let cx = page.desk.document.context();
+        let is_open = page
+            .desk
+            .app
+            .is_command_palette_active(WindowId::PRIMARY, cx);
+        assert!(!is_open.unwrap(), "{name}");
+        page.route("Escape", false);
+    }
+}

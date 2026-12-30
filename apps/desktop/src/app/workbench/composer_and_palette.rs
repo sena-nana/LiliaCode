@@ -2,7 +2,7 @@ use super::*;
 
 use crate::app::{HeldFiles, NEW_CONVERSATION_DRAFT_KEY, WindowSession};
 use crate::composer::Dropped;
-use crate::messages::{AutomationMsg, ComposerTarget, MemoryMsg, PluginMsg, ProjectPageMsg};
+use crate::messages::{ComposerTarget, PluginMsg};
 use crate::plugin_results::PanelKey;
 use crate::store::{PluginsStoreStoreFields, RefusedFile};
 
@@ -1324,12 +1324,7 @@ impl LiliaDesktopApp {
 
         let primary = (key.modifiers.control || key.modifiers.meta) && !key.modifiers.alt;
         let lower = logical.to_ascii_lowercase();
-        let open_modal = self
-            .windows
-            .get(&window_id)
-            .and_then(|s| active_modal_untracked(s.store));
-        let palette_active = self.is_command_palette_active(window_id, cx)?;
-        let modal_open = open_modal.is_some() || palette_active;
+        let modal_open = self.modal_overlay(window_id, cx).is_some();
         let active_tab = self
             .windows
             .get(&window_id)
@@ -1382,19 +1377,13 @@ impl LiliaDesktopApp {
                 || (key.modifiers.shift && lower == "p"))
         {
             // The palette replaces whatever overlay is up, which would drop an unsaved form.
-            if modal_open && !palette_active {
+            if modal_open && !self.is_command_palette_active(window_id, cx)? {
                 return Ok(false);
             }
             return self.toggle_command_palette(window_id, cx);
         }
 
-        if logical == "Escape" {
-            if palette_active {
-                return self.close_command_palette(window_id, cx);
-            }
-            if let Some(surface) = open_modal {
-                return self.close_modal_surface(window_id, cx, context, surface);
-            }
+        if logical == "Escape" && !modal_open {
             let Some(session) = self.windows.get(&window_id) else {
                 return Ok(false);
             };
@@ -1772,74 +1761,6 @@ impl LiliaDesktopApp {
         }
 
         Ok(false)
-    }
-
-    /// `Escape` on an open modal. `Ok(false)` leaves the key to the overlay itself.
-    fn close_modal_surface(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        surface: ModalSurface,
-    ) -> Result<bool, DesktopError> {
-        match surface {
-            ModalSurface::CommandPalette => return self.close_command_palette(window_id, cx),
-            ModalSurface::WorkspaceSettings => self.close_workspace_settings(window_id, cx)?,
-            ModalSurface::MarkdownLightbox => self.close_markdown_lightbox(window_id, cx)?,
-            ModalSurface::BrowserImagePreview => {
-                return self.close_browser_image_preview(window_id, cx);
-            }
-            ModalSurface::ArtifactPreview => self.close_artifact_preview(window_id, cx)?,
-            ModalSurface::CheckpointRestore => {
-                self.close_checkpoint_restore_dialog(window_id, cx)?;
-            }
-            ModalSurface::ReplaceAnswers => self.cancel_replacement(window_id, cx)?,
-            ModalSurface::SubagentWorktreeDiff => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .tools()
-                        .subagents()
-                        .subagent_worktree_diff_open()
-                        .set(false);
-                    cx.flush_reactive()?;
-                }
-            }
-            ModalSurface::ProjectCommands => {
-                self.answer_project_commands(window_id, cx, false)?;
-            }
-            ModalSurface::PluginOffer => {
-                let answer = PluginMsg::AnswerOffer { allowed: false };
-                self.handle_plugin_message(window_id, cx, context, answer)?;
-            }
-            ModalSurface::MergeConversation => {
-                self.handle_workplace_message(window_id, cx, context, WorkplaceMsg::CloseMerge)?;
-            }
-            ModalSurface::NewTask => {
-                self.handle_project_page_message(
-                    window_id,
-                    cx,
-                    context,
-                    ProjectPageMsg::HideNewTask,
-                )?;
-            }
-            ModalSurface::AutomationEditor => {
-                self.handle_project_page_message(
-                    window_id,
-                    cx,
-                    context,
-                    ProjectPageMsg::Automation(AutomationMsg::HideEditor),
-                )?;
-            }
-            ModalSurface::MergeMemories => {
-                self.handle_memory_message(window_id, cx, context, MemoryMsg::HideMerge)?;
-            }
-            ModalSurface::Confirm => return Ok(false),
-            ModalSurface::SettingsEditor => {
-                self.handle_settings_message(window_id, cx, context, SettingsMsg::CloseEditor)?;
-            }
-        }
-        Ok(true)
     }
 
     pub(in crate::app) fn cycle_composer_mode_or_plan(

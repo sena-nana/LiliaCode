@@ -159,6 +159,7 @@ pub struct WindowSession {
     pub subagent_worktree_diff_dialog: Entity<Dialog>,
     pub artifact_preview_dialog: Entity<Dialog>,
     pub workspace_settings_dialog: Entity<Dialog>,
+    pub replace_answers_dialog: Entity<Dialog>,
     pub sidebar_context_menu: Entity<nana_ui::runtime::AnchoredActionMenu>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: crate::view::DesktopDispatcher,
@@ -1117,6 +1118,7 @@ impl LiliaDesktopApp {
                 subagent_worktree_diff_dialog: handles.subagent_worktree_diff_dialog,
                 artifact_preview_dialog: handles.artifact_preview_dialog,
                 workspace_settings_dialog: handles.workspace_settings_dialog,
+                replace_answers_dialog: handles.replace_answers_dialog,
                 sidebar_context_menu: handles.sidebar_context_menu,
                 targets: handles.targets,
                 dispatcher: handles.dispatcher,
@@ -1132,7 +1134,7 @@ impl LiliaDesktopApp {
         self.refresh_project_commands(handles.store);
         self.refresh_plugin_interfaces(cx)?;
         if window_id == WindowId::PRIMARY {
-            self.offer_new_plugins(window_id, false);
+            self.offer_new_plugins(window_id, cx, false)?;
         }
         cx.flush_reactive()?;
         if let Some((tone, message)) = initial_toast {
@@ -2369,7 +2371,7 @@ impl ApplicationState for LiliaDesktopApp {
         &mut self,
         id: WindowId,
         probe: InputProbe<'_>,
-        _windows: &mut HashMap<WindowId, ApplicationWindow>,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> InputClaim {
         let InputPayload::Key(key) = &probe.event.payload else {
@@ -2382,6 +2384,8 @@ impl ApplicationState for LiliaDesktopApp {
             self.note_typing(id);
             return InputClaim::Pass;
         }
+        let window = windows.get(&id);
+        let asked = window.and_then(|it| self.modal_overlay(id, it.document.context()));
         let Some(session) = self.windows.get_mut(&id) else {
             return InputClaim::Pass;
         };
@@ -2389,10 +2393,7 @@ impl ApplicationState for LiliaDesktopApp {
             session.pressed_at = probe.focused;
             return InputClaim::Pass;
         }
-        let is_asked = || {
-            crate::store::active_modal_untracked(session.store)
-                == Some(crate::store::ModalSurface::ReplaceAnswers)
-        };
+        let is_asked = || asked == Some(session.replace_answers_dialog.stable_id());
         let is_on_single_press = || {
             let is_named = crate::target_ids::takes_single_presses;
             let mut focused = probe.focused.into_iter();
@@ -2453,7 +2454,7 @@ impl ApplicationState for LiliaDesktopApp {
                     return Ok(RuntimeProgramUpdate::default());
                 };
                 let store = session.store;
-                let modal_blocking = crate::store::active_modal_untracked(store).is_some();
+                let modal_blocking = self.modal_overlay(id, cx).is_some();
                 if store.shell().active_tab().get_untracked().is_full_page() || modal_blocking {
                     self.composer.file_drag = None;
                     let hidden = self.show_file_drag(id, cx);
@@ -2577,8 +2578,7 @@ impl ApplicationState for LiliaDesktopApp {
                     let active_tab = shell.active_tab().get_untracked();
                     let terminal_visible = !active_tab.is_full_page()
                         && is_dock_pane_open_untracked(session.store, WorkbenchTab::Terminal);
-                    let modal_blocking =
-                        crate::store::active_modal_untracked(session.store).is_some();
+                    let modal_blocking = self.modal_overlay(id, cx).is_some();
                     terminal_visible
                         && !modal_blocking
                         && input.pointer_hit.is_some_and(|hit| {

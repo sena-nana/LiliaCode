@@ -3,7 +3,7 @@ use lilia_harness::{CheckpointRestoreResult, RestoreAnyway, RestoreChoice};
 use super::undos::named_paths;
 use super::*;
 use crate::messages::RestoreFailure;
-use crate::store::{CheckpointPreview, WorkbenchStore, active_modal_untracked, is_about};
+use crate::store::{CheckpointPreview, WorkbenchStore, is_about};
 use nana_ui::runtime::view::Store;
 
 /// Why nothing was restored.
@@ -328,7 +328,7 @@ impl LiliaDesktopApp {
                 let is_still_wanted = store.shell().active_conversation_id().get_untracked()
                     == conversation_id
                     && overlays.checkpoint_restore_turn_id().get_untracked() == turn_id
-                    && active_modal_untracked(store).is_none();
+                    && self.modal_overlay(window_id, cx).is_none();
                 if is_still_wanted {
                     overlays.checkpoint_restore_is_outdated().set(true);
                     return self.show_checkpoint_preview(window_id, cx, context);

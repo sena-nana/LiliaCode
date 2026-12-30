@@ -1033,7 +1033,7 @@ impl LiliaDesktopApp {
         Self::apply_runtime_introspection(store, &introspection);
         self.sync_extensions_config(store)?;
         self.show_toast(store, "info", "已刷新运行环境与扩展配置");
-        self.offer_new_plugins(window_id, true);
+        self.offer_new_plugins(window_id, cx, true)?;
         cx.flush_reactive()?;
         Ok(())
     }

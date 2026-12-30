@@ -4945,16 +4945,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
         app.is_command_palette_active(WindowId::PRIMARY, document.context())
             .expect("palette opened")
     );
-    assert!(
-        app.handle_key_shortcut(
-            WindowId::PRIMARY,
-            document.context_mut(),
-            None,
-            &make_key("Escape", false, false),
-            false,
-        )
-        .expect("escape closes palette")
-    );
+    super::press_escape(&mut app, &mut document);
     document.flush(viewport, &mut shaper).expect("layout");
     assert!(
         !app.is_command_palette_active(WindowId::PRIMARY, document.context())
@@ -16401,7 +16392,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
         SettingsEditor::Hook
     );
 
-    let mut press = |key: &str, primary: bool| {
+    let press = |app: &mut LiliaDesktopApp, document: &mut RuntimeDocument, key: &str| {
         app.handle_key_shortcut(
             WindowId::PRIMARY,
             document.context_mut(),
@@ -16412,7 +16403,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
                 state: KeyState::Pressed,
                 repeat: false,
                 modifiers: InputModifiers {
-                    control: primary,
+                    control: true,
                     ..InputModifiers::default()
                 },
             },
@@ -16420,8 +16411,8 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
         )
         .expect("shortcut")
     };
-    press("k", true);
-    press("1", true);
+    press(&mut app, &mut document, "k");
+    press(&mut app, &mut document, "1");
     assert!(!store.shell().command_palette_open().get_untracked());
     assert!(!is_dock_pane_open_untracked(store, WorkbenchTab::Diff));
     assert_eq!(
@@ -16429,7 +16420,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
         SettingsEditor::Hook
     );
 
-    assert!(press("Escape", false));
+    super::press_escape(&mut app, &mut document);
     assert_eq!(
         store.settings().active_editor().get_untracked(),
         SettingsEditor::None
@@ -16440,7 +16431,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
         "Escape closes the drawer, not the settings page under it"
     );
     assert!(
-        press("k", true),
+        press(&mut app, &mut document, "k"),
         "the palette opens again once it is closed"
     );
 }

@@ -184,7 +184,7 @@ impl LiliaDesktopApp {
             }
             Err(err) => self.show_toast(store, "error", err.to_string()),
         }
-        self.offer_due_plugins(window_id);
+        self.offer_due_plugins(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
     }

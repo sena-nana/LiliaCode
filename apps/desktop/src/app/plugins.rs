@@ -17,9 +17,9 @@ use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{DesktopMessage, PluginMsg, SettingsMsg};
 use crate::plugin_results::PanelKey;
 use crate::store::{
-    ComposerStoreStoreFields, ConversationStoreStoreFields, ModalSurface, OfferedPlugin, OutputAct,
-    PluginOffer, PluginsStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, has_blocking_interaction_untracked,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, OfferedPlugin, OutputAct, PluginOffer,
+    PluginsStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, has_blocking_interaction_untracked,
     is_dock_pane_open_untracked,
 };
 use crate::timeline::{TimelineEntryRow, timeline_entries_with_cards, timeline_events};
@@ -79,7 +79,7 @@ impl LiliaDesktopApp {
                 self.put_into_composer(window_id, cx, store, composed)
             }
             PluginMsg::Refreshed => {
-                self.offer_new_plugins(window_id, true);
+                self.offer_new_plugins(window_id, cx, true)?;
                 Ok(cx.flush_reactive()?)
             }
             PluginMsg::OpenPanel(key) => self.open_plugin_panel(window_id, cx, store, key),
@@ -289,9 +289,14 @@ impl LiliaDesktopApp {
 
     /// Asks about plugins that the user has not decided about, or does so later if that would get in
     /// the way of something. One window asks for all. `asked`: the user just looked for them.
-    pub(super) fn offer_new_plugins(&self, window_id: WindowId, asked: bool) {
+    pub(super) fn offer_new_plugins(
+        &self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        asked: bool,
+    ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
-            return;
+            return Ok(());
         };
         let store = session.store;
         let is_asked = self
@@ -299,18 +304,18 @@ impl LiliaDesktopApp {
             .values()
             .any(|session| session.store.plugins().offer().get_untracked().is_some());
         if is_asked {
-            return;
+            return Ok(());
         }
+        // Shows what was just asked, which the offer then waits for.
+        cx.flush_reactive()?;
         let is_typing = !asked && session.typed_at.is_some_and(|at| at.elapsed() < TYPING);
         let in_the_way = is_typing
             || has_blocking_interaction_untracked(store)
-            || ModalSurface::ALL
-                .iter()
-                .any(|modal| modal.is_open_untracked(store));
+            || self.modal_overlay(window_id, cx).is_some();
         let is_due = store.plugins().offer_is_due();
         set_if_changed(is_due, in_the_way);
         if in_the_way {
-            return;
+            return Ok(());
         }
         let found = self.harness_read().list_user_plugins().unwrap_or_default();
         let plugins: Vec<_> = found
@@ -323,13 +328,19 @@ impl LiliaDesktopApp {
                 ..PluginOffer::default()
             }));
         }
+        Ok(())
     }
 
-    pub(super) fn offer_due_plugins(&self, window_id: WindowId) {
+    pub(super) fn offer_due_plugins(
+        &self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
         let session = self.windows.get(&window_id);
         if session.is_some_and(|it| it.store.plugins().offer_is_due().get_untracked()) {
-            self.offer_new_plugins(window_id, false);
+            self.offer_new_plugins(window_id, cx, false)?;
         }
+        Ok(())
     }
 
     pub(super) fn answer_plugin_offer(

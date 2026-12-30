@@ -30,7 +30,14 @@ mod workplace;
 
 use lilia_contracts::{TerminalCellColor, TerminalGridCell, TerminalGridSnapshot};
 use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, PermissionRequest};
+use nana_ui::runtime::HeadlessInput;
+use nana_ui::runtime::host::RuntimeDocument;
+use nana_ui_platform::{
+    InputModifiers, InputPayload, KeyInput, KeyState, LogicalKey, PhysicalKey, WindowId,
+};
 
+use crate::app::LiliaDesktopApp;
+use crate::messages::DesktopMessage;
 use crate::store::WorkbenchStore;
 
 /// Opens a runtime that keeps credentials in memory, away from the keyring of the machine.
@@ -77,6 +84,27 @@ pub(super) fn reopen_runtime(
             }
             result => return result.expect("reopen"),
         }
+    }
+}
+
+/// Escape on its way through NanaUI, which closes what is open there.
+pub(super) fn press_escape(app: &mut LiliaDesktopApp, document: &mut RuntimeDocument) {
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    let key = KeyInput {
+        physical: PhysicalKey("Escape".into()),
+        logical: LogicalKey("Escape".into()),
+        modifiers: InputModifiers::default(),
+        state: KeyState::Pressed,
+        repeat: false,
+    };
+    let cx = document.context_mut();
+    let mut input = HeadlessInput::bind(cx, session.document);
+    let routed = input.route(cx, InputPayload::Key(key)).expect("route");
+    assert!(routed.handled);
+    for message in cx.take_program_messages() {
+        let message = message.downcast::<DesktopMessage>().expect("message");
+        app.process_desktop_message(WindowId::PRIMARY, cx, None, *message)
+            .expect("handle");
     }
 }
 

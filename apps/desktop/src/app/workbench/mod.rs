@@ -50,21 +50,21 @@ use crate::composer::{
 };
 use crate::messages::{
     ArchivedConversationUndoItem, CodingMsg, ConversationCheckpointInfo, ConversationMsg,
-    ConversationSelectionPayload, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
+    ConversationSelectionPayload, DesktopMessage, PendingConfirmAction, ShellMsg,
     TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationModes,
     ConversationOverlaysStoreStoreFields, ConversationRow, ConversationStoreStoreFields, FileDrag,
     FilesStoreStoreFields, GitStoreStoreFields, InteractionsStoreStoreFields,
-    LiveStreamStoreStoreFields, ModalSurface, NewConversationChoice, OutputsStoreStoreFields,
-    ProjectRow, SelectionLoad, SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields,
+    LiveStreamStoreStoreFields, NewConversationChoice, OutputsStoreStoreFields, ProjectRow,
+    SelectionLoad, SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields,
     ShellStoreStoreFields, SubagentRow, SubagentsStoreStoreFields, TelemetrySnapshot,
     TerminalRecordRow, TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields,
     TrajectoryRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
-    active_modal_untracked, approval_rows_from_view, browser_host_request_rows_from_requests,
-    browser_tab_rows_from_states, context_provider_rows_from_introspection, default_dock_hidden,
-    default_dock_root, detected_env_rows_from_harness, diff_file_rows, dock_id_for_tab,
+    approval_rows_from_view, browser_host_request_rows_from_requests, browser_tab_rows_from_states,
+    context_provider_rows_from_introspection, default_dock_hidden, default_dock_root,
+    detected_env_rows_from_harness, diff_file_rows, dock_id_for_tab,
     git_status_entries_from_snapshot, git_status_summary_text, has_blocking_interaction_untracked,
     is_dock_pane_front_untracked, is_dock_pane_open_untracked, lilia_permission_mode_key,
     normalize_right_panel, parse_lilia_permission_mode, provider_rows_from_profiles,
@@ -581,7 +581,7 @@ impl LiliaDesktopApp {
             ShellMsg::RefreshProjectCommands => {
                 if let Some(session) = self.windows.get(&window_id) {
                     self.refresh_project_commands(session.store);
-                    self.offer_due_plugins(window_id);
+                    self.offer_due_plugins(window_id, cx)?;
                     cx.flush_reactive()?;
                 }
             }
@@ -714,7 +714,11 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &AppContext,
     ) -> KeyContext {
-        self.build_key_context_for_window(window_id, cx, true)
+        let base = KeyContext::new(["workbench"]);
+        match self.windows.get(&window_id) {
+            Some(session) => cx.document_key_context(session.document, base),
+            None => base,
+        }
     }
 
     pub(crate) fn key_context_for_palette(
@@ -722,39 +726,28 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &AppContext,
     ) -> KeyContext {
-        self.build_key_context_for_window(window_id, cx, false)
+        let mut context = self.key_context_for_window(window_id, cx);
+        // The palette lists what can be done without it.
+        let palette = self.windows.get(&window_id).map(|it| it.command_palette);
+        if self.modal_overlay(window_id, cx) == palette.map(|it| it.stable_id()) {
+            context.remove(CONTEXT_MODAL);
+        }
+        context
     }
 
-    pub(super) fn build_key_context_for_window(
+    /// What takes the workbench out of reach of the keyboard and the pointer.
+    pub(in crate::app) fn modal_overlay(
         &self,
         window_id: WindowId,
         cx: &AppContext,
-        include_palette_modal: bool,
-    ) -> KeyContext {
-        let mut ctx = if let Some(session) = self.windows.get(&window_id) {
-            cx.document_key_context(session.document, KeyContext::new(["workbench"]))
-        } else {
-            KeyContext::new(["workbench"])
-        };
-        if let Some(session) = self.windows.get(&window_id) {
-            let other_modal =
-                crate::store::active_modal_below_palette_untracked(session.store).is_some();
-            if include_palette_modal {
-                let palette_open = session.store.shell().command_palette_open().get_untracked()
-                    || self
-                        .is_command_palette_active(window_id, cx)
-                        .unwrap_or(false);
-                if other_modal || palette_open {
-                    ctx.insert(CONTEXT_MODAL);
-                }
-            } else if !other_modal {
-                // `document_key_context` tags active runtime overlays (including the palette
-                // itself) with `CONTEXT_MODAL`; omit it while searching palette commands so
-                // workbench actions remain searchable unless another modal is open.
-                ctx.remove(CONTEXT_MODAL);
-            }
+    ) -> Option<StableNodeId> {
+        let session = self.windows.get(&window_id)?;
+        if !cx.has_blocking_runtime_overlay(session.document) {
+            return None;
         }
-        ctx
+        let host = cx.read(session.shell, |shell| shell.overlay).ok()??;
+        let active = cx.world().overlay_host(host)?.active?;
+        (active != session.sidebar_context_menu.stable_id()).then_some(active)
     }
 
     #[cfg(test)]
@@ -2797,7 +2790,7 @@ impl LiliaDesktopApp {
             }
             // The agent may have changed what the project runs.
             self.refresh_project_commands(session.store);
-            self.offer_due_plugins(window_id);
+            self.offer_due_plugins(window_id, cx)?;
             cx.flush_reactive()?;
             if changed {
                 self.search_again_soon();
