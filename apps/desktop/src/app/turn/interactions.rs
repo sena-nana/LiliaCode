@@ -67,16 +67,18 @@ impl LiliaDesktopApp {
             .composer()
             .plan_mode_enabled()
             .get_untracked();
-        {
+        self.harness_read().set_global_lilia_permission_mode(mode)?;
+        let changed = {
             let guard = self.harness_read();
-            guard.set_global_lilia_permission_mode(mode)?;
-            if !current_conversation.is_empty() {
-                let parsed_conversation =
-                    ConversationId::new(&current_conversation).map_err(HarnessError::from)?;
-                if was_plan {
-                    let _ = guard.set_conversation_plan_mode(&parsed_conversation, false);
-                }
-                guard.set_conversation_lilia_permission_mode(&parsed_conversation, mode)?;
+            if let Ok(conversation) = ConversationId::new(&current_conversation) {
+                let set = guard.set_conversation_lilia_permission_mode(&conversation, mode);
+                set.and_then(|()| {
+                    if was_plan {
+                        guard.set_conversation_plan_mode(&conversation, false)
+                    } else {
+                        Ok(())
+                    }
+                })
             } else {
                 let choice = store.conversation().composer().new_conversation_choice();
                 choice.update(|choice| {
@@ -85,8 +87,9 @@ impl LiliaDesktopApp {
                         choice.plan = Some(false);
                     }
                 });
+                Ok(())
             }
-        }
+        };
         for session in self.windows.values() {
             let automations = session.store.project_page().automations();
             automations.default_permission().set(mode);
@@ -95,6 +98,7 @@ impl LiliaDesktopApp {
             let shown = session.store.shell().active_conversation_id();
             self.show_modes_of(&shown.get_untracked());
         }
+        changed?;
         if was_plan {
             store
                 .conversation()

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use lilia_contracts::{Actor, ConversationId, ProductConversation};
 use lilia_harness::{
-    ConversationRunState, LiliaProviderProfile, PermissionDecisionKind, SaveAutomationInput,
-    SubagentApprovalBroker,
+    ConversationRunState, LiliaPermissionMode, LiliaProviderProfile, PermissionDecisionKind,
+    SaveAutomationInput, SubagentApprovalBroker, plan_mode_active_reminder,
 };
 use lilia_product::{NewTask, ProductCommand, TaskChange};
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
@@ -1031,6 +1031,63 @@ fn a_prompt_queued_in_the_main_window_is_sent_after_it_closed() {
                     && rows.iter().any(|row| row.markdown.contains("写好了。"))
             })
         });
+}
+
+#[test]
+fn a_message_queued_in_plan_mode_runs_in_plan_mode() {
+    let mut windows = TwoWindows::open();
+    let gate = Gate::default();
+    gate.holds_back(&windows.adapter, || text("好的。"));
+    windows.submit(MAIN, "先来的问题");
+    let conversation = windows.main_conversation.clone();
+    windows.running.turn_until("the reply runs", |running| {
+        runs_somewhere(running, MAIN, &conversation)
+    });
+    windows.dispatch(MAIN, ConversationMsg::TogglePlanMode);
+    windows.submit(MAIN, "排队的问题");
+    windows.running.turn_for(Duration::from_millis(300));
+    gate.open();
+    let adapter = Arc::clone(&windows.adapter);
+    let queued = move || {
+        let mut requests = adapter.requests().into_iter();
+        requests.find_map(|request| {
+            let request = serde_json::to_string(&request).unwrap();
+            request.contains("排队的问题").then_some(request)
+        })
+    };
+    windows
+        .running
+        .turn_until("the queued message is sent", |_| queued().is_some());
+    let reminder = serde_json::to_string(plan_mode_active_reminder()).unwrap();
+    assert!(queued().unwrap().contains(reminder.trim_matches('"')));
+    let harness = windows.running.host.program().state.inner.harness_arc();
+    let conversation = ConversationId::new(conversation).unwrap();
+    let harness = harness.read().unwrap();
+    assert!(harness.is_conversation_plan_mode(&conversation));
+}
+
+#[test]
+fn a_message_that_is_refused_changes_no_mode() {
+    let mut windows = TwoWindows::open();
+    let shown = ConversationMsg::SetConversationPermissionMode("ask".into());
+    windows.dispatch(MAIN, shown);
+    windows.running.turn_for(Duration::from_millis(100));
+    let conversation = ConversationId::new(&windows.main_conversation).unwrap();
+    let harness = windows.running.host.program().state.inner.harness_arc();
+    let raised = LiliaPermissionMode::Bypass;
+    let modes = harness.read().unwrap();
+    modes
+        .set_conversation_lilia_permission_mode(&conversation, raised)
+        .unwrap();
+    drop(modes);
+    let live = windows.running.store(MAIN).conversation().live();
+    live.generating_conversation_ids()
+        .set([windows.main_conversation.clone()].into());
+    windows.dispatch(MAIN, ConversationMsg::SubmitPrompt);
+    windows.running.turn_for(Duration::from_millis(100));
+    let modes = harness.read().unwrap();
+    let kept = modes.conversation_lilia_permission_mode(&conversation);
+    assert_eq!(kept, raised);
 }
 
 #[cfg(unix)]

@@ -10,7 +10,7 @@ use mutsuki_agent_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::HarnessError;
+use crate::{HarnessError, saved_file};
 
 pub const SUBMIT_PLAN_TOOL_NAME: &str = "submit_plan";
 pub const PLAN_PROFILE_SUFFIX: &str = ".plan";
@@ -334,11 +334,20 @@ pub fn resolution_approves_plan(
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PlanModeState {
     active: BTreeSet<String>,
     had_active_turn: BTreeSet<String>,
     pending_exit_reminders: BTreeSet<String>,
+}
+
+impl PlanModeState {
+    fn forget(&mut self, conversation_id: &ConversationId) {
+        let key = conversation_id.as_str();
+        self.active.remove(key);
+        self.had_active_turn.remove(key);
+        self.pending_exit_reminders.remove(key);
+    }
 }
 
 /// Durable, thread-safe state machine tracking conversations in read-only Plan Mode and one-shot
@@ -407,56 +416,41 @@ impl PlanModeRegistry {
         enabled: bool,
     ) -> Result<(), HarnessError> {
         let key = conversation_id.as_str();
-        let snapshot = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
+        self.change(|state| {
             if enabled {
-                guard.active.insert(key.to_owned());
-                guard.pending_exit_reminders.remove(key);
+                state.active.insert(key.to_owned());
+                state.pending_exit_reminders.remove(key);
             } else {
-                let was_active = guard.active.remove(key);
-                let had_turn = guard.had_active_turn.remove(key);
+                let was_active = state.active.remove(key);
+                let had_turn = state.had_active_turn.remove(key);
                 if was_active && had_turn {
-                    guard.pending_exit_reminders.insert(key.to_owned());
+                    state.pending_exit_reminders.insert(key.to_owned());
                 }
             }
-            guard.active.clone()
-        };
-        self.persist(&snapshot)
+        })
     }
 
     /// Exits Plan Mode via explicit `submit_plan` approval without queuing a manual exit reminder.
     pub fn approve_and_exit(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
-        let key = conversation_id.as_str();
-        let snapshot = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
-            guard.active.remove(key);
-            guard.had_active_turn.remove(key);
-            guard.pending_exit_reminders.remove(key);
-            guard.active.clone()
-        };
-        self.persist(&snapshot)
+        self.change(|state| state.forget(conversation_id))
     }
 
-    /// Restores active Plan Mode state after an aborted/failed plan approval attempt.
+    /// Restores active Plan Mode state after an aborted/failed plan approval attempt, even if it
+    /// cannot be saved: the conversation must not go on with more permission.
     pub fn restore_active(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
         let key = conversation_id.as_str();
-        let snapshot = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
-            guard.active.insert(key.to_owned());
-            guard.had_active_turn.insert(key.to_owned());
-            guard.pending_exit_reminders.remove(key);
-            guard.active.clone()
+        let restore = |state: &mut PlanModeState| {
+            state.active.insert(key.to_owned());
+            state.had_active_turn.insert(key.to_owned());
+            state.pending_exit_reminders.remove(key);
         };
-        self.persist(&snapshot)
+        let saved = self.change(restore);
+        if saved.is_err()
+            && let Ok(mut state) = self.state.lock()
+        {
+            restore(&mut state);
+        }
+        saved
     }
 
     /// Exits Plan Mode like [`Self::approve_and_exit`], for the time being: until the exit is kept,
@@ -490,29 +484,23 @@ impl PlanModeRegistry {
         &self,
         conversation_id: &ConversationId,
     ) -> Result<(), HarnessError> {
-        let key = conversation_id.as_str();
-        let snapshot = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
-            guard.active.remove(key);
-            guard.had_active_turn.remove(key);
-            guard.pending_exit_reminders.remove(key);
-            guard.active.clone()
-        };
-        self.persist(&snapshot)
+        self.change(|state| state.forget(conversation_id))
     }
 
-    fn persist(&self, snapshot: &BTreeSet<String>) -> Result<(), HarnessError> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// If the file cannot be written, nothing changes.
+    fn change(&self, change: impl FnOnce(&mut PlanModeState)) -> Result<(), HarnessError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| HarnessError::Runtime("plan mode registry mutex poisoned".into()))?;
+        let mut changed = state.clone();
+        change(&mut changed);
+        if let Some(path) = &self.path
+            && changed.active != state.active
+        {
+            saved_file::save(path, "计划模式", &changed.active)?;
         }
-        let encoded = serde_json::to_string_pretty(snapshot)?;
-        std::fs::write(path, encoded)?;
+        *state = changed;
         Ok(())
     }
 }
@@ -585,6 +573,28 @@ mod tests {
             std::slice::from_ref(&req),
             &revised
         ));
+    }
+
+    #[test]
+    fn plan_mode_stays_on_if_its_end_cannot_be_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("plan_modes.json");
+        let registry = PlanModeRegistry::open(&path).unwrap();
+        let planned = ConversationId::new("planned").unwrap();
+        registry.set_enabled(&planned, true).unwrap();
+        let exit = registry.exit_until_dropped(&planned).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        drop(exit);
+        assert!(registry.is_enabled(&planned));
+        assert!(registry.set_enabled(&planned, false).is_err());
+        assert!(registry.remove_conversation(&planned).is_err());
+        assert!(registry.is_enabled(&planned));
+
+        std::fs::remove_dir(&path).unwrap();
+        registry.set_enabled(&planned, false).unwrap();
+        let reopened = PlanModeRegistry::open(&path).unwrap();
+        assert!(!reopened.is_enabled(&planned));
     }
 
     #[test]

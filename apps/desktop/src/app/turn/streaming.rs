@@ -595,7 +595,6 @@ impl LiliaDesktopApp {
         if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(());
         }
-        self.hold_to_shown_modes(store)?;
         let raw_prompt = override_prompt.clone().unwrap_or_else(|| {
             store
                 .conversation()
@@ -725,6 +724,7 @@ impl LiliaDesktopApp {
         let attached_files = attached_files(editor.as_ref());
         let current_project = store.shell().active_project_id().get_untracked();
         let current_conversation = store.shell().active_conversation_id().get_untracked();
+        self.hold_to_shown_modes(store)?;
         let (project_id, conversation_id) = if current_conversation.is_empty() {
             if !clear_draft {
                 // What is in the composer is not what is sent.
@@ -925,7 +925,6 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.hold_to_shown_modes(store)?;
         let conversation_id = store.shell().active_conversation_id().get_untracked();
         if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
@@ -981,6 +980,7 @@ impl LiliaDesktopApp {
         else {
             return Ok(());
         };
+        self.hold_to_shown_modes(store)?;
         self.spawn_turn_worker_with_prepare(
             window_id,
             cx,

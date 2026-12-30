@@ -1105,6 +1105,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let shown = shown_modes(store);
+        // During a turn, the approval of its plan may have ended the plan mode a moment ago.
+        let is_at_work = Self::is_conversation_generating(store, &conversation);
         {
             let harness = self.harness_read();
             harness.pin_conversation_permission_mode(&id)?;
@@ -1113,7 +1115,7 @@ impl LiliaDesktopApp {
             if permission != modes.permission {
                 harness.set_conversation_lilia_permission_mode(&id, permission)?;
             }
-            if shown.plan && !modes.plan {
+            if shown.plan && !modes.plan && !is_at_work {
                 harness.set_conversation_plan_mode(&id, true)?;
             }
         }

@@ -142,6 +142,11 @@ pub enum HarnessError {
     HomeWriter(#[from] HomeWriterError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{name}没有保存成功，请重试")]
+    NotSaved {
+        name: &'static str,
+        source: std::io::Error,
+    },
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("profile compile error: {0}")]

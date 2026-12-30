@@ -1513,12 +1513,14 @@ impl LiliaDesktopApp {
         let next = !self
             .harness_read()
             .is_conversation_plan_mode(&parsed_conversation);
-        self.harness_read()
-            .set_conversation_plan_mode(&parsed_conversation, next)?;
+        let changed = self
+            .harness_read()
+            .set_conversation_plan_mode(&parsed_conversation, next);
         for session in self.windows.values() {
             self.read_permission_of_conversations(session.store);
         }
         self.show_modes_of(&conversation_id);
+        changed?;
         let msg = if next {
             "已开启计划模式（只读规划，批准后执行）"
         } else {
@@ -1996,7 +1998,6 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.hold_to_shown_modes(store)?;
         let conversation_id = store.shell().active_conversation_id().get_untracked();
         if Self::is_conversation_generating(store, &conversation_id) {
             self.show_toast(
@@ -2064,6 +2065,7 @@ impl LiliaDesktopApp {
             else {
                 return Ok(());
             };
+            self.hold_to_shown_modes(store)?;
             self.spawn_turn_worker_with_prepare(
                 window_id,
                 cx,
@@ -2077,6 +2079,7 @@ impl LiliaDesktopApp {
                 |exec, _tid, prepared| exec.run_prepared_turn(prepared),
             )
         } else {
+            self.hold_to_shown_modes(store)?;
             let parsed_conversation =
                 ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
             let exec = self.harness_read().turn_executor();

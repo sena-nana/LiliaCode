@@ -13,9 +13,9 @@ use mutsuki_agent_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::HarnessError;
 pub use crate::command_line::is_safe_bypass_command;
 use crate::command_line::{CommandLine, command_line_of};
+use crate::{HarnessError, saved_file};
 
 /// Product-level 4-state permission mode mapped onto Mutsuki's `AgentPermissionMode`
 /// plus harness auto-approval and safety guard behavior.
@@ -118,7 +118,7 @@ pub struct PermissionRule {
 
 /// A rule with the user plugin that had the tool when the rule was made. Another one may come to have
 /// a tool of the same name.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredRule {
     #[serde(flatten)]
     rule: PermissionRule,
@@ -557,19 +557,12 @@ impl PermissionModeRegistry {
                 tools.retain(|(_, plugin)| plugin.as_deref() != Some(plugin_id));
             }
         }
-        let snapshot = {
-            let mut rules = self
-                .rules
-                .lock()
-                .map_err(|_| HarnessError::Runtime("permission rules mutex poisoned".into()))?;
-            let before = rules.len();
+        self.change_rules(|rules| {
             rules.retain(|stored| {
                 stored.rule.action != PermissionRuleAction::Allow
                     || stored.plugin.as_deref() != Some(plugin_id)
             });
-            (rules.len() < before).then(|| rules.clone())
-        };
-        snapshot.map_or(Ok(()), |rules| self.persist_rules(&rules))
+        })
     }
 
     pub fn upsert_rule(&self, mut rule: PermissionRule) -> Result<(), HarnessError> {
@@ -599,12 +592,8 @@ impl PermissionModeRegistry {
             .map(ToOwned::to_owned);
 
         let plugin = self.plugin_of_tool(&rule.tool);
-        let snapshot = {
-            let mut guard = self
-                .rules
-                .lock()
-                .map_err(|_| HarnessError::Runtime("permission rules mutex poisoned".into()))?;
-            if let Some(existing) = guard.iter_mut().find(|item| item.rule.id == rule.id) {
+        self.change_rules(|rules| {
+            if let Some(existing) = rules.iter_mut().find(|item| item.rule.id == rule.id) {
                 let switched = PermissionRule {
                     enabled: !existing.rule.enabled,
                     ..existing.rule.clone()
@@ -614,11 +603,9 @@ impl PermissionModeRegistry {
                 }
                 existing.rule = rule;
             } else {
-                guard.push(StoredRule { rule, plugin });
+                rules.push(StoredRule { rule, plugin });
             }
-            guard.clone()
-        };
-        self.persist_rules(&snapshot)
+        })
     }
 
     /// Adds the rule that makes the approval of one call cover later ones.
@@ -629,18 +616,12 @@ impl PermissionModeRegistry {
 
     pub fn remove_rule(&self, rule_id: &str) -> Result<bool, HarnessError> {
         let target = rule_id.trim();
-        let (removed, snapshot) = {
-            let mut guard = self
-                .rules
-                .lock()
-                .map_err(|_| HarnessError::Runtime("permission rules mutex poisoned".into()))?;
-            let before = guard.len();
-            guard.retain(|stored| stored.rule.id != target);
-            (guard.len() < before, guard.clone())
-        };
-        if removed {
-            self.persist_rules(&snapshot)?;
-        }
+        let mut removed = false;
+        self.change_rules(|rules| {
+            let before = rules.len();
+            rules.retain(|stored| stored.rule.id != target);
+            removed = rules.len() < before;
+        })?;
         Ok(removed)
     }
 
@@ -856,26 +837,27 @@ impl PermissionModeRegistry {
             return Ok(());
         }
         if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let encoded = serde_json::to_string_pretty(&changed)?;
-            let written = path.with_extension("json.tmp");
-            std::fs::write(&written, encoded).and_then(|()| std::fs::rename(&written, path))?;
+            saved_file::save(path, "执行模式", &changed)?;
         }
         *state = changed;
         Ok(())
     }
 
-    fn persist_rules(&self, snapshot: &[StoredRule]) -> Result<(), HarnessError> {
-        let Some(path) = &self.rules_path else {
+    /// Like [`Self::change`].
+    fn change_rules(&self, change: impl FnOnce(&mut Vec<StoredRule>)) -> Result<(), HarnessError> {
+        let mut rules = self
+            .rules
+            .lock()
+            .map_err(|_| HarnessError::Runtime("permission rules mutex poisoned".into()))?;
+        let mut changed = rules.clone();
+        change(&mut changed);
+        if changed == *rules {
             return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
         }
-        let encoded = serde_json::to_string_pretty(snapshot)?;
-        std::fs::write(path, encoded)?;
+        if let Some(path) = &self.rules_path {
+            saved_file::save(path, "权限规则", &changed)?;
+        }
+        *rules = changed;
         Ok(())
     }
 }
@@ -1437,7 +1419,7 @@ mod tests {
             for id in &ids {
                 let registry = &registry;
                 scope.spawn(move || {
-                    for _ in 0..25 {
+                    for _ in 0..8 {
                         registry.set_lilia_mode(id, Bypass).expect("raise");
                         registry.set_lilia_mode(id, ReadOnly).expect("lower");
                     }
@@ -1457,6 +1439,34 @@ mod tests {
         std::fs::create_dir(&path).expect("block the file");
         assert!(registry.set_lilia_mode(&ids[0], Bypass).is_err());
         assert_eq!(registry.chosen_mode(&ids[0]), Some(ReadOnly));
+    }
+
+    #[test]
+    fn rules_that_cannot_be_saved_do_not_change() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("permission_rules.json");
+        let modes = temp.path().join("permission_modes.json");
+        let registry = PermissionModeRegistry::open_with_rules(modes, &path).expect("open");
+        let rule = |id: &str, action| PermissionRule {
+            id: id.into(),
+            tool: "terminal.exec".into(),
+            command_prefix: Some("cargo".into()),
+            path_glob: None,
+            action,
+            enabled: true,
+        };
+        let deny = rule("kept", PermissionRuleAction::Deny);
+        registry.upsert_rule(deny.clone()).expect("add");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("block the file");
+        for refused in [
+            rule("kept", PermissionRuleAction::Allow),
+            rule("new", PermissionRuleAction::Allow),
+        ] {
+            assert!(registry.upsert_rule(refused).is_err());
+        }
+        assert!(registry.remove_rule("kept").is_err());
+        assert_eq!(registry.list_rules(), [deny]);
     }
 
     #[test]

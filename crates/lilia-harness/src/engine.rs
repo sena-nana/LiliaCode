@@ -697,13 +697,15 @@ impl ConversationModelSettingsRegistry {
     }
 
     fn persist(&self, state: &ConversationModelOverridesState) -> Result<(), HarnessError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let body = serde_json::to_string_pretty(state)
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        std::fs::write(&self.path, body)?;
-        Ok(())
+        let parent = self.path.parent().map_or(Ok(()), std::fs::create_dir_all);
+        parent
+            .and_then(|()| std::fs::write(&self.path, body))
+            .map_err(|source| HarnessError::NotSaved {
+                name: "会话设置",
+                source,
+            })
     }
 }
 

@@ -481,9 +481,33 @@ fn a_queued_message_has_the_modes_that_were_shown() {
         .set([begun.clone()].into());
     windows.write(MAIN, "之后再做");
     windows.send(MAIN, ConversationMsg::SubmitPrompt);
-    let shown = ConversationModes { plan: true, ..ASK };
-    assert_eq!(windows.modes(&begun), shown);
-    assert_eq!(windows.shown(MAIN), shown);
+    // The approval of the plan of the running turn may have ended the plan mode.
+    assert_eq!(windows.modes(&begun), ASK);
+    assert_eq!(windows.shown(MAIN), ASK);
+}
+
+#[test]
+fn all_windows_show_the_part_of_a_change_that_was_saved() {
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut windows = Windows::open(home.path(), root.path());
+    let project = windows.project("half");
+    windows.select_project(MAIN, &project);
+    let begun = windows.begin(MAIN);
+    windows.choose(MAIN, "ask", "auto");
+    windows.send(MAIN, ConversationMsg::TogglePlanMode);
+    windows.send(OTHER, ShellMsg::SelectConversation(begun.clone()));
+    let file = home.path().join("agent/plan_modes.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let choice = ConversationMsg::SetConversationPermissionMode("bypass".into());
+    assert!(windows.desk.try_send(choice).is_err());
+    let saved = ConversationModes {
+        reasoning_effort: ReasoningEffort::Auto,
+        ..FREE
+    };
+    assert_eq!(windows.modes(&begun), saved);
+    assert_eq!(windows.shown(MAIN), saved);
+    assert_eq!(windows.shown(OTHER), saved);
 }
 
 #[test]
