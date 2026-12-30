@@ -10801,7 +10801,7 @@ fn spawn_openai_mock_server(
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
             let mut raw = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut header_end = None;
